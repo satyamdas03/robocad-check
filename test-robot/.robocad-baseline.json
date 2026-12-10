@@ -1,0 +1,20 @@
+{
+  "tool": "robocad-check",
+  "format": 1,
+  "findings": [
+    {
+      "path": "mjcf/pair.xml",
+      "check": "effort_velocity",
+      "kind": "joint",
+      "name": "j1",
+      "status": "warn"
+    },
+    {
+      "path": "urdf/caster.urdf",
+      "check": "inertia_too_large",
+      "kind": "link",
+      "name": "caster",
+      "status": "fail"
+    }
+  ]
+}

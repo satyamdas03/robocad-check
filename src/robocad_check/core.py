@@ -1,0 +1,681 @@
+"""Pick the model files, run the checks on each, collect rows with their lines.
+
+Formats:
+
+* ``.urdf``            -> checked. A file with no ``<link>`` (a xacro fragment) is skipped, not failed.
+* ``.xml`` / ``.mjcf`` -> checked as MJCF when the root element is ``<mujoco>``; any other ``.xml``
+  (ROS ``package.xml``, launch files) is ignored. MJCF needs the ``mujoco`` package.
+* ``.xacro``           -> expanded in Python exactly as the website expands it (``xacro_expand``; no ROS),
+                         with the root as the folder ``$(find pkg)`` searches, then checked as the URDF
+                         it gives. A xacro another xacro file includes is skipped (not checked on its own),
+                         so is one that expands to no ``<link>`` (macros only) and a MoveIt
+                         ``.srdf.xacro``. One the expander refuses is an error
+                         with the website's reason.
+* ``.usd`` family      -> checked with the RoboCAD USD checks when usd-core is installed (``[usd]`` extra); skipped otherwise.
+
+Readers for more formats plug in through the ``robocad_check.readers`` entry-point group: the entry
+name is the suffix (``.usd``), the object is ``reader(path: Path, context: dict) -> dict`` returning
+``{"format": str, "rows": [check rows]}``. A plugin reader replaces the built-in one for its suffix.
+"""
+from __future__ import annotations
+
+import fnmatch
+import hashlib
+import json
+import os
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from defusedxml import ElementTree as ET
+
+from robocad_check import engine, locate, meshes
+
+DEFAULT_PATTERNS = ("**/*.urdf", "**/*.xml", "**/*.mjcf", "**/*.xacro", "**/*.usd", "**/*.usda", "**/*.usdc", "**/*.usdz")
+SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".tox", ".mypy_cache", ".pytest_cache"}
+MODEL_SUFFIXES = {".urdf", ".xml", ".mjcf", ".xacro", ".usd", ".usda", ".usdc", ".usdz"}
+USD_SUFFIXES = {".usd", ".usda", ".usdc", ".usdz"}
+VERDICTS = ("fail", "warn")
+
+
+@dataclass
+class FileReport:
+    path: str  # relative to the root, forward slashes
+    format: str
+    status: str  # checked | skipped | error
+    note: str = ""
+    rows: list[dict] = field(default_factory=list)
+
+    def count(self, status: str) -> int:
+        return sum(1 for row in self.rows if row.get("status") == status)
+
+
+# ------------------------------------------------------------------------------------------------
+# Selection
+
+def rel(path: Path, root: Path) -> str:
+    try:
+        return path.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return Path(path).as_posix()
+
+
+def _skipped_dir(path: Path, root: Path) -> bool:
+    try:
+        parts = path.resolve().relative_to(root.resolve()).parts
+    except ValueError:
+        parts = path.parts
+    return any(part in SKIP_DIRS for part in parts[:-1])
+
+
+def collect(inputs: list[str], root: Path, excludes: list[str]) -> list[Path]:
+    """Files named directly, folders searched with the default patterns, globs relative to root."""
+    found: list[Path] = []
+    for item in inputs or ["."]:
+        candidate = Path(item) if Path(item).is_absolute() else root / item
+        if candidate.is_file():
+            found.append(candidate)
+        elif candidate.is_dir():
+            for pattern in DEFAULT_PATTERNS:
+                found += [p for p in candidate.glob(pattern) if p.is_file() and not _skipped_dir(p, root)]
+        else:
+            found += [p for p in root.glob(item) if p.is_file() and not _skipped_dir(p, root)]
+    out, seen = [], set()
+    for path in sorted(found, key=lambda p: rel(p, root)):
+        key = rel(path, root)
+        if key in seen or any(fnmatch.fnmatch(key, pattern) for pattern in excludes):
+            continue
+        seen.add(key)
+        out.append(path)
+    return out
+
+
+def changed_since(base: str, root: Path) -> set[str] | None:
+    """Repo-relative paths changed between ``base`` and the working tree, plus untracked files, or None
+    when git cannot say. The working tree is what is checked, so an uncommitted edit or a new file that
+    has not been added counts as changed. In CI the working tree is the checkout, so it equals HEAD there.
+    Deleted files stay in the list and renames show both paths, so a model whose mesh was deleted or
+    moved away is still selected.
+    """
+    try:
+        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=root, capture_output=True, text=True, check=True).stdout.strip()
+        # Diff against the working tree (no second commit): tracked files, staged or not.
+        tracked = subprocess.run(
+            ["git", "diff", "--name-only", "--no-renames", base, "--"],
+            cwd=root, capture_output=True, text=True, check=True,
+        ).stdout
+        # Untracked files that are not ignored. --full-name keeps them relative to the top, like diff.
+        untracked = subprocess.run(
+            ["git", "ls-files", "--others", "--exclude-standard", "--full-name"],
+            cwd=root, capture_output=True, text=True, check=True,
+        ).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    top_path = Path(top)
+    names = (tracked + untracked).splitlines()
+    return {rel(top_path / line.strip(), root) for line in names if line.strip()}
+
+
+def root_tag(path: Path) -> str | None:
+    try:
+        for _event, element in ET.iterparse(str(path), events=("start",)):
+            return element.tag
+    except Exception:
+        return None
+    return None
+
+
+def is_model(path: Path) -> bool:
+    """A file this tool reports on: model suffixes, but ``.xml`` only with a ``<mujoco>`` root."""
+    suffix = path.suffix.lower()
+    if suffix not in MODEL_SUFFIXES:
+        return False
+    return suffix != ".xml" or root_tag(path) == "mujoco"
+
+
+def mesh_paths(path: Path, root: Path, mesh_roots: list[Path]) -> set[str]:
+    """Every root-relative path a URDF's meshes resolve to or could resolve to, for change selection.
+
+    Candidates that do not exist count too: a mesh deleted in this change no longer resolves, and
+    the model that names it is exactly the one that must be checked."""
+    if path.suffix.lower() != ".urdf":
+        return set()
+    try:
+        tree = ET.parse(str(path)).getroot()
+    except Exception:
+        return set()
+    out: set[str] = set()
+    for mesh in tree.iter("mesh"):
+        reference = mesh.get("filename")
+        if reference:
+            out |= {rel(candidate, root) for candidate in meshes.candidates(reference, path, mesh_roots, root)}
+    return out
+
+
+# ------------------------------------------------------------------------------------------------
+# Running
+
+def _plugins(group: str) -> dict:
+    try:
+        from importlib.metadata import entry_points
+
+        return {ep.name: ep for ep in entry_points(group=group)}
+    except Exception:
+        return {}
+
+
+def _scrub(rows: list[dict], root: Path) -> list[dict]:
+    """No absolute local paths in any output: replace the root with nothing."""
+    text = json.dumps(rows, default=lambda o: list(o) if isinstance(o, tuple) else str(o))
+    for variant in {str(root.resolve()), root.resolve().as_posix()}:
+        for form in (variant + "\\", variant + "/", variant):
+            text = text.replace(json.dumps(form)[1:-1], "")
+    return json.loads(text)
+
+
+def _attach_lines(rows: list[dict], text: str, fmt: str) -> list[dict]:
+    index = locate.LineIndex(text, fmt)
+    for row in rows:
+        if row.get("status") not in VERDICTS:
+            continue
+        found = locate.targets(row)
+        row["locations"] = [
+            {"kind": t.kind, "name": t.name, "line": index.find(t)} for t in found
+        ] or [{"kind": "file", "name": "", "line": 1}]
+    return rows
+
+
+def check_file(path: Path, root: Path, mesh_roots: list[Path], *, compare: Path | None = None) -> FileReport | None:
+    """One file's report, or None for a file that is not a robot model (ignored, not counted).
+    ``compare``: the same robot in the other format (the CLI's --compare), for the pair rows."""
+    shown = rel(path, root)
+    suffix = path.suffix.lower()
+    plugin = _plugins("robocad_check.readers").get(suffix)
+    if plugin is not None:
+        try:
+            result = plugin.load()(path, {"root": root, "mesh_roots": mesh_roots})
+        except Exception as exc:
+            return FileReport(shown, suffix.lstrip("."), "error", f"reader plugin failed: {type(exc).__name__}: {exc}")
+        rows = _scrub(list(result.get("rows", [])), root)
+        text = path.read_text(encoding="utf-8", errors="replace") if suffix == ".usda" else ""
+        return FileReport(shown, result.get("format", suffix.lstrip(".")), "checked", result.get("note", ""), _attach_lines(rows, text, "usd"))
+    if suffix in USD_SUFFIXES:
+        return _check_usd(path, root, shown, mesh_roots)
+    if suffix == ".xacro":
+        return _check_xacro(path, root, mesh_roots, shown, compare)
+    if suffix in (".xml", ".mjcf"):
+        tag = root_tag(path)
+        if suffix == ".xml" and tag != "mujoco":
+            return None
+        return _check_mjcf(path, root, mesh_roots, shown, compare)
+    if suffix == ".urdf":
+        return _check_urdf(path, root, mesh_roots, shown, compare)
+    return None
+
+
+UNSAFE_RULE = {
+    "rule": "mesh and asset paths stay inside the repository or a --mesh-root; file://, absolute, drive, share and climbing paths are not read",
+    "source": "robocad-check (the action reads files named by a pull request)",
+}
+
+
+def unsafe_row(rejected: dict[str, str]) -> dict:
+    items = [{"mesh": ref, "reason": why} for ref, why in rejected.items()]
+    return {
+        "id": "mesh_path_unsafe",
+        "status": "fail",
+        "measured": {"rejected": items},
+        "threshold": dict(UNSAFE_RULE),
+        "explanation": f"{len(items)} path(s) point outside the repository or could not be screened, and were not read; keep meshes inside the repo, name them by package:// or a relative path, and keep included files plain XML.",
+    }
+
+
+MJCF_COMPILER_DIRS = ("meshdir", "texturedir", "assetdir")
+# Every path attribute MuJoCo reads: file= on any element, and the six cube-texture faces. Any
+# other attribute starting with "file" fails closed until it is added here.
+MJCF_FILE_ATTRS = frozenset({"file", "fileback", "filedown", "filefront", "fileleft", "fileright", "fileup"})
+MAX_INCLUDE_DEPTH = 8
+SUB_MODEL_REASON = "MJCF sub-models (<model file=...>) are not screened yet; MuJoCo not run"
+
+
+def mjcf_unsafe_paths(path: Path, root: Path, mesh_roots: list[Path]) -> dict[str, str]:
+    """Every path attribute and compiler directory an MJCF (and the files it includes) names that
+    leads outside the repository, read from the text before MuJoCo is given the file: MuJoCo opens
+    those paths itself.
+
+    Paths resolve as MuJoCo resolves them: from the main model's folder (and, to be safe, the
+    including file's folder too), under every meshdir/texturedir/assetdir set in the main file or
+    any include. Fails closed: a file or include this scan cannot read (bad XML, a DTD entity
+    defusedxml refuses, a missing include), an include chain deeper than ``MAX_INCLUDE_DEPTH``, or
+    an unknown ``file*`` attribute, or any ``<model file=...>`` sub-model (it starts its own folder
+    scope, which this scan does not model) is reported as unsafe, because MuJoCo might open what
+    this scan never saw."""
+    bases = [root, *mesh_roots]
+    out: dict[str, str] = {}
+    files = _mjcf_tree(path, root, bases, out)
+    main_dir = path.parent
+
+    def folders(source: Path) -> list[Path]:
+        # MuJoCo resolves paths in an included file from the main model's folder; some versions
+        # used the including file's folder. Both must stay inside.
+        return [main_dir] if source.parent == main_dir else [main_dir, source.parent]
+
+    # Compiler folders apply model-wide, from whichever file sets them, so collect them all first.
+    prefixes: list[list[str]] = [[]]
+    for source, tree in files:
+        for compiler in tree.iter("compiler"):
+            for name in MJCF_COMPILER_DIRS:
+                value = compiler.get(name)
+                if value is None:
+                    continue
+                parts = meshes._lexical_parts(value)
+                if parts is None or not all(meshes._inside(folder.joinpath(*parts), bases) for folder in folders(source)):
+                    out[value] = "directory is absolute, a share, a drive or outside the repository"
+                else:
+                    prefixes.append(parts)
+    for source, tree in files:
+        for element in tree.iter():
+            if not isinstance(element.tag, str):
+                continue
+            for attr, value in element.attrib.items():
+                if not attr.rsplit("}", 1)[-1].lower().startswith("file"):
+                    continue
+                if attr not in MJCF_FILE_ATTRS:
+                    out[value] = f"attribute {attr!r} is not one this screen knows; not screened, MuJoCo not run"
+                    continue
+                parts = meshes._lexical_parts(value)
+                if parts is None:
+                    out[value] = "path is absolute, a share or a drive"
+                    continue
+                # Every compiler folder with every base folder: stricter than MuJoCo (which picks
+                # one by element type), never looser.
+                targets = [folder.joinpath(*prefix, *parts) for folder in folders(source) for prefix in prefixes]
+                if not all(meshes._inside(target, bases) for target in targets):
+                    out[value] = "path leads outside the repository"
+    return out
+
+
+def _mjcf_tree(main: Path, root: Path, bases: list[Path], out: dict[str, str]) -> list[tuple[Path, object]]:
+    """The main MJCF and every file it includes, parsed. Anything that cannot be read, a missing
+    include, or nesting deeper than ``MAX_INCLUDE_DEPTH`` goes into ``out`` (fail closed)."""
+    files: list[tuple[Path, object]] = []
+    seen: set[str] = set()
+
+    def visit(path: Path, depth: int, label: str) -> None:
+        key = os.path.normpath(str(path))
+        if key in seen:
+            return  # already screened (an include cycle); MuJoCo reports the cycle itself
+        if depth > MAX_INCLUDE_DEPTH:
+            out[label] = f"include nesting too deep (over {MAX_INCLUDE_DEPTH}); not screened, MuJoCo not run"
+            return
+        seen.add(key)
+        try:
+            tree = ET.parse(str(path)).getroot()
+        except Exception as exc:
+            out[label] = f"file could not be screened ({type(exc).__name__}); MuJoCo not run"
+            return
+        files.append((path, tree))
+        for element in tree.iter():
+            if element.tag not in ("include", "model") or element.get("file") is None:
+                continue
+            value = element.get("file")
+            if element.tag == "model":
+                # <model file=...> starts a new folder scope (the sub-model's own folder and
+                # compiler dirs, inherited by its includes). Not modelled here: fail closed.
+                out[value] = SUB_MODEL_REASON
+                continue
+            parts = meshes._lexical_parts(value)
+            if parts is None:
+                continue  # refused by the attribute screen
+            candidates = list(dict.fromkeys([main.parent.joinpath(*parts), path.parent.joinpath(*parts)]))
+            if not all(meshes._inside(candidate, bases) for candidate in candidates):
+                continue  # refused by the attribute screen
+            found = [candidate for candidate in candidates if candidate.is_file()]
+            if not found:
+                out[value] = "included file not found; not screened, MuJoCo not run"
+            for candidate in found:
+                visit(candidate, depth + 1, value)
+
+    visit(main, 0, rel(main, root))
+    return files
+
+
+# Rows that still say something true about a file that did not parse: the parse failure itself, and a
+# mesh-path refusal (the path screen never needs the model to be whole).
+_KEPT_WHEN_UNPARSED = frozenset({"parse", "mesh_path_unsafe"})
+
+
+def _skip_when_unparsed(rows: list[dict]) -> list[dict]:
+    """A file that did not parse has no whole model to check. Every other row is marked skipped, so
+    nothing passes on a file we could not read. The parse row keeps its fail."""
+    if not any(r.get("id") == "parse" and r.get("status") == "fail" for r in rows):
+        return rows
+    out = []
+    for row in rows:
+        if row.get("id") in _KEPT_WHEN_UNPARSED:
+            out.append(row)
+        else:
+            out.append({
+                "id": row.get("id"), "status": "skipped", "measured": {},
+                "threshold": row.get("threshold", {}), "explanation": "Not run: the file did not parse.",
+            })
+    return out
+
+
+def _check_urdf(path: Path, root: Path, mesh_roots: list[Path], shown: str, compare: Path | None = None) -> FileReport:
+    v2 = engine.load()
+    text = path.read_text(encoding="utf-8", errors="replace")
+    note = ""
+    tag = root_tag(path)
+    if tag == "robot":
+        try:
+            links = len(ET.parse(str(path)).getroot().findall("link"))
+        except Exception:
+            links = -1
+        if links == 0:
+            return FileReport(shown, "urdf", "skipped", "No <link> elements: looks like a xacro fragment included by another file.")
+        if "xacro" in text and ("${" in text or "<xacro:" in text):
+            note = "Contains xacro markup; checked as written, ${...} not expanded."
+    info = meshes.measure(path, v2.extra, mesh_roots, root)
+    try:
+        rows = v2.checks(
+            path,
+            available_meshes=set(info.resolved),
+            mesh_diagonals=info.tier1_diagonals or None,
+            mesh_boxes=info.com_boxes or None,
+            extra_mesh_diagonals=info.extra_diagonals or None,
+            extra_mesh_boxes=info.extra_boxes or None,
+            compare_path=compare,
+        )
+        if info.rejected:
+            rows.append(unsafe_row(info.rejected))
+    except Exception as exc:
+        return FileReport(shown, "urdf", "error", f"checks crashed: {type(exc).__name__}: {exc}")
+    return FileReport(shown, "urdf", "checked", note, _attach_lines(_skip_when_unparsed(_scrub(rows, root)), text, "urdf"))
+
+
+# One file walk per root per run: the xacro files of a folder share it.
+_XACRO_DROPS: dict[str, tuple] = {}
+
+
+def forget_xacro_drops() -> None:
+    _XACRO_DROPS.clear()
+
+
+def _xacro_drop(root: Path):
+    """(drop, xacro files, entry files) for a root: entries are the xacro files no other one includes."""
+    xe = engine.xacro()
+    key = str(root.resolve())
+    if key not in _XACRO_DROPS:
+        drop = xe.DiskDrop(root)
+        candidates = {name for name in drop.keys() if name.lower().endswith(".xacro")}
+        _XACRO_DROPS[key] = (drop, candidates, set(xe.xacro_entries(drop)))
+    return _XACRO_DROPS[key]
+
+
+XACRO_NOTE = "Expanded from xacro in Python, as the website expands it."
+
+
+def _check_xacro(path: Path, root: Path, mesh_roots: list[Path], shown: str, compare: Path | None = None) -> FileReport:
+    if path.name.lower().endswith(".srdf.xacro"):
+        return FileReport(shown, "xacro", "skipped", "SRDF (MoveIt's semantic description): it states no links or joints of its own, so nothing here checks it.")
+    xe = engine.xacro()
+    if not path.resolve().is_relative_to(root.resolve()):
+        return FileReport(shown, "xacro", "error", "Not expanded: the xacro is outside the root, which is the folder $(find) searches.")
+    try:
+        drop, candidates, entries = _xacro_drop(root)
+    except xe.XacroRefused as exc:
+        return FileReport(shown, "xacro", "error", f"Not expanded, so not checked: {exc.reason}")
+    if shown in candidates and shown not in entries:
+        return FileReport(shown, "xacro", "skipped", "Included by another xacro file, so not checked on its own.")
+    try:
+        expanded = xe.expand_files(drop, shown)
+    except xe.XacroRefused as exc:
+        return FileReport(shown, "xacro", "error", f"Not expanded, so not checked: {exc.reason}")
+    except Exception as exc:
+        return FileReport(shown, "xacro", "error", f"xacro expansion crashed: {type(exc).__name__}: {exc}")
+    try:
+        links = len(ET.fromstring(expanded.urdf).findall("link"))
+    except Exception:
+        links = -1
+    if links == 0:
+        return FileReport(shown, "xacro", "skipped", "Expands to a robot with no <link>: it only defines macros, or another file uses it.")
+    v2 = engine.load()
+    note = " ".join([XACRO_NOTE, *expanded.notes])
+    info = meshes.measure(path, v2.extra, mesh_roots, root, text=expanded.urdf, drop_root=root.resolve())
+    try:
+        rows = v2.checks_expanded(
+            path,
+            expanded.urdf,
+            available_meshes=set(info.resolved),
+            mesh_diagonals=info.tier1_diagonals or None,
+            mesh_boxes=info.com_boxes or None,
+            extra_mesh_diagonals=info.extra_diagonals or None,
+            extra_mesh_boxes=info.extra_boxes or None,
+            compare_path=compare,
+        )
+        if info.rejected:
+            rows.append(unsafe_row(info.rejected))
+    except Exception as exc:
+        return FileReport(shown, "xacro", "error", f"checks crashed: {type(exc).__name__}: {exc}")
+    source = path.read_text(encoding="utf-8", errors="replace")
+    return FileReport(shown, "xacro", "checked", note, _attach_lines(_skip_when_unparsed(_scrub(rows, root)), source, "urdf"))
+
+
+USD_INSTALL_HINT = "USD needs the usd-core package: pip install 'robocad-check[usd]'."
+
+
+def _allowed_bases(root: Path, mesh_roots: list[Path]) -> list[Path]:
+    return [root.resolve()] + [m.resolve() for m in mesh_roots]
+
+
+def _inside(candidate: Path, allowed: list[Path]) -> bool:
+    return any(candidate == base or base in candidate.parents for base in allowed)
+
+
+# USD asset paths may carry backtick expressions that the resolver evaluates; the gate cannot
+# predict what they resolve to, so such a path is refused outright.
+_UNSAFE_ASSET_MARKERS = ("`",)
+
+# Metadata keys whose plain string values are file paths (value clips name them as strings).
+_ASSET_STRING_KEYS = frozenset({"templateAssetPath", "manifestAssetPath"})
+
+
+def _collect_asset_paths(value, found: list[str]) -> None:
+    """Gather every asset path a field or time sample value can name: SdfAssetPath values anywhere in
+    nested metadata (clips dictionaries, asset arrays), and plain strings under the clip path keys."""
+    from pxr import Sdf
+
+    if isinstance(value, Sdf.AssetPath):
+        if value.path:
+            found.append(value.path)
+    elif isinstance(value, str):
+        return
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            if key in _ASSET_STRING_KEYS and isinstance(item, str):
+                if item:
+                    found.append(item)
+            else:
+                _collect_asset_paths(item, found)
+    elif hasattr(value, "__iter__"):
+        for item in value:
+            _collect_asset_paths(item, found)
+
+
+# Fields that cannot be converted to Python but hold numbers, never paths (layer offsets of sublayers).
+_NON_ASSET_FIELDS = frozenset({"subLayerOffsets"})
+
+
+def _value_asset_paths(layer) -> tuple[list[str], int]:
+    """Every asset path a layer names inside field values and time samples, not only in its composition
+    arcs, plus how many fields could not be read. Value clips (clip metadata, manifests, clip time samples)
+    load other layers lazily, when values are read, so the gate must see them before any stage is opened.
+    An unreadable field could hide a path, so the caller counts each one as unsafe."""
+    from pxr import Sdf
+
+    found: list[str] = []
+    unreadable = 0
+
+    def visit(spec_path) -> None:
+        nonlocal unreadable
+        obj = layer.GetObjectAtPath(spec_path)
+        if obj is not None:
+            for key in obj.ListInfoKeys():
+                try:
+                    value = obj.GetInfo(key)
+                except TypeError:
+                    if key not in _NON_ASSET_FIELDS:
+                        unreadable += 1
+                    continue
+                _collect_asset_paths(value, found)
+        for when in layer.ListTimeSamplesForPath(spec_path):
+            try:
+                _collect_asset_paths(layer.QueryTimeSample(spec_path, when), found)
+            except TypeError:
+                unreadable += 1
+
+    layer.Traverse(Sdf.Path.absoluteRootPath, visit)
+    return found, unreadable
+
+
+def usd_outside_references(path: Path, root: Path, mesh_roots: list[Path]) -> int:
+    """How many references the USD file, or a layer it pulls in, cannot be shown to stay inside the
+    repository or a ``--mesh-root``. Fails closed: a reference that resolves outside, does not resolve,
+    carries an expression, or names a layer that cannot be opened all count as unsafe. This covers
+    composition arcs and every asset path in field values and time samples (value clips included).
+    Only layers already inside the allowed folders are opened, so nothing outside is read. Returns a
+    count only: the paths themselves are not echoed. An unreadable root file is not counted here; the
+    USD checks report it as a parse failure.
+    """
+    from pxr import Sdf
+
+    allowed = _allowed_bases(root, mesh_roots)
+    unsafe = 0
+    seen: set[str] = set()
+    # (path, composed): a composed layer must open for the gate to see its references. A value-level
+    # asset (a texture, say) is only opened if it is a layer; a file that is not one is never read.
+    queue: list[tuple[Path, bool]] = [(Path(path).resolve(), True)]
+    first = True
+    while queue:
+        current, composed = queue.pop()
+        if str(current) in seen:
+            continue
+        seen.add(str(current))
+        try:
+            layer = Sdf.Layer.FindOrOpen(str(current))
+        except Exception:
+            layer = None
+        if layer is None:
+            if composed and not first:
+                unsafe += 1  # a layer the stage would need but the gate cannot open
+            first = False
+            continue
+        first = False
+        value_assets, unreadable = _value_asset_paths(layer)
+        unsafe += unreadable
+        refs = [(asset, True) for asset in layer.GetCompositionAssetDependencies()]
+        refs += [(asset, False) for asset in value_assets]
+        for asset, is_composed in refs:
+            if any(marker in asset for marker in _UNSAFE_ASSET_MARKERS):
+                unsafe += 1
+                continue
+            resolved = layer.ComputeAbsolutePath(asset)
+            if not resolved:
+                unsafe += 1  # unresolved here, possibly resolved differently by the stage: refuse
+                continue
+            target = Path(resolved).resolve()
+            if _inside(target, allowed):
+                queue.append((target, is_composed))
+            else:
+                unsafe += 1
+    return unsafe
+
+
+def stage_layers_outside(stage, root: Path, mesh_roots: list[Path]) -> int:
+    """How many layers the opened stage actually uses sit outside the allowed folders. This is the
+    check on what the stage really loaded, so a resolution difference between the gate and the stage
+    cannot slip past it. Anonymous in-memory layers are fine; a layer with no real path is not."""
+    allowed = _allowed_bases(root, mesh_roots)
+    outside = 0
+    for layer in stage.GetUsedLayers():
+        if layer.identifier.startswith("anon:"):
+            continue
+        real = layer.realPath
+        if not real or not _inside(Path(real).resolve(), allowed):
+            outside += 1
+    return outside
+
+
+def _check_usd(path: Path, root: Path, shown: str, mesh_roots: list[Path]) -> FileReport:
+    """A USD stage run through the RoboCAD USD checks. Needs ``pxr`` (usd-core); skipped without it.
+
+    The composition references are checked before the stage is opened: a reference that resolves
+    outside the repository or a mesh root fails the file closed (exit 2), like an unsafe MJCF path."""
+    try:
+        import pxr  # noqa: F401
+    except ImportError:
+        return FileReport(shown, "usd", "skipped", USD_INSTALL_HINT)
+    try:
+        outside = usd_outside_references(path, root, mesh_roots)
+    except Exception as exc:
+        return FileReport(shown, "usd", "error", f"USD references could not be checked: {type(exc).__name__}")
+    if outside:
+        return FileReport(
+            shown, "usd", "error",
+            f"{outside} reference(s) could not be shown to stay inside the repository or a --mesh-root; the file was not read.",
+        )
+    try:
+        from pxr import Usd
+
+        stage = Usd.Stage.Open(str(path), Usd.Stage.LoadAll)
+    except Exception:
+        stage = None  # nothing was composed; the USD checks below report the parse failure
+    loaded_outside = stage_layers_outside(stage, root, mesh_roots) if stage is not None else 0
+    if loaded_outside:
+        return FileReport(
+            shown, "usd", "error",
+            f"{loaded_outside} layer(s) the stage loads are outside the repository or a --mesh-root; the file was not checked.",
+        )
+    try:
+        usd_checks = engine.usd()
+        rows = usd_checks.checks_usd(path)
+    except Exception as exc:
+        return FileReport(shown, "usd", "error", f"USD checks crashed: {type(exc).__name__}: {exc}")
+    text = path.read_text(encoding="utf-8", errors="replace") if path.suffix.lower() == ".usda" else ""
+    return FileReport(shown, "usd", "checked", "", _attach_lines(_scrub(rows, root), text, "usd"))
+
+
+def _takes_root(v2) -> bool:
+    """True when the engine's ``checks`` accepts ``root`` (engines from 10 Dec 2026 on)."""
+    import inspect
+
+    return "root" in inspect.signature(v2.checks).parameters
+
+
+def _check_mjcf(path: Path, root: Path, mesh_roots: list[Path], shown: str, compare: Path | None = None) -> FileReport:
+    rejected = mjcf_unsafe_paths(path, root, mesh_roots)
+    if rejected:
+        text = path.read_text(encoding="utf-8", errors="replace")
+        note = "MuJoCo was not run: the file names paths outside the repository, or a file could not be screened."
+        return FileReport(shown, "mjcf", "checked", note, _attach_lines([unsafe_row(rejected)], text, "mjcf"))
+    try:
+        import mujoco  # noqa: F401
+    except Exception:
+        return FileReport(shown, "mjcf", "error", "MJCF needs MuJoCo: pip install 'robocad-check[mjcf]'.")
+    v2 = engine.load()
+    try:
+        # v2 corrects the MJCF rows the frozen reader gets wrong (welded bodies, bare frames) and
+        # sizes bodies from their geoms; meshes resolve under the compiler's meshdir, which may climb
+        # (``../meshes``) as far as the repository root that mjcf_unsafe_paths screened against.
+        rows = v2.checks(path, compare_path=compare, root=root) if _takes_root(v2) else v2.checks(path, compare_path=compare)
+    except Exception as exc:
+        return FileReport(shown, "mjcf", "error", f"checks crashed: {type(exc).__name__}: {exc}")
+    text = path.read_text(encoding="utf-8", errors="replace")
+    return FileReport(shown, "mjcf", "checked", "", _attach_lines(_skip_when_unparsed(_scrub(rows, root)), text, "mjcf"))
+
+
+def engine_hashes() -> dict:
+    """sha256 of each check module as shipped (imports pointed inside this package)."""
+    here = Path(__file__).resolve().parent / "_vendor"
+    return {name: hashlib.sha256((here / name).read_bytes()).hexdigest() for name in ("model_checks.py", "model_checks_extra.py", "model_checks_gaps.py", "model_checks_v2.py", "mjcf_reader.py", "model_fixes.py")}

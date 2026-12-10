@@ -1,0 +1,58 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "robocad-check"
+version = "0.1.0"
+description = "Physics checks for URDF, MJCF and USD robot models in CI: mass, inertia, joints, meshes, kinematic tree. SARIF, JUnit and a baseline."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "RoboCAD" }]
+keywords = ["urdf", "mjcf", "usd", "robotics", "mujoco", "ros", "lint", "ci", "sarif"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Science/Research",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Topic :: Scientific/Engineering",
+  "Topic :: Software Development :: Quality Assurance",
+]
+dependencies = [
+  "defusedxml>=0.7",
+  "numpy>=1.21",
+  "trimesh>=3.9",
+]
+
+[project.optional-dependencies]
+mjcf = ["mujoco>=3.0"]
+usd = ["usd-core>=24.0"]
+test = ["pytest>=8", "pyyaml>=6"]
+
+[project.urls]
+Homepage = "https://github.com/satyamdas03/robocad-check"
+Issues = "https://github.com/satyamdas03/robocad-check/issues"
+
+[project.scripts]
+robocad-check = "robocad_check.cli:main"
+
+[project.entry-points."robocad_check.fixers"]
+builtin = "robocad_check.fixer:fix"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-m 'not heavy'"
+markers = ["heavy: installs packages into a fresh venv (network)"]

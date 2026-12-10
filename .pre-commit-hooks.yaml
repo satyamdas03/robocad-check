@@ -1,0 +1,8 @@
+- id: robocad-check
+  name: robocad-check
+  description: Physics checks (mass, inertia, joints, meshes, tree) for URDF, MJCF and USD robot models.
+  entry: robocad-check
+  language: python
+  files: '\.(urdf|xml|mjcf|usd|usda|usdc|usdz)$'
+  pass_filenames: true
+  require_serial: false

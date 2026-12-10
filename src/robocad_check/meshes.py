@@ -1,0 +1,323 @@
+"""Find the mesh files a URDF names, and measure their boxes the way the website does.
+
+Candidate order for a reference, per search root (the same order as the website and
+``model_checks_extra.mesh_bounds``):
+
+* ``package://pkg/rest`` -> ``root/rest``, ``root/pkg/rest``, ``root/../pkg/rest``, then ``rest``
+  with its leading folders dropped one at a time (longest remaining suffix first)
+* anything else         -> beside the URDF, then ``root/name``
+
+Search roots, in order: each ``--mesh-root`` given, the ROS package that owns the URDF (the nearest
+folder above it holding a ``package.xml`` whose ``<name>`` is ``pkg``, or a folder named ``pkg``),
+then the repository root.
+
+One difference from the website: the website treats every uploaded file name as available, because
+an upload is one robot. A repository holds many, and a ``base.stl`` somewhere else must not hide a
+missing one, so here a mesh counts as present only when its own path resolves to a file.
+
+Containment: the model file comes from a pull request, so a mesh path is read only when it stays
+inside the repository root or a ``--mesh-root``. ``file://``, absolute paths, network shares
+(two leading slashes, either way round), drive letters and any ``:`` are refused from the text alone, before the file system is
+touched (a UNC path would make Windows reach out to a server). A path that climbs out with ``..``
+is refused, and every candidate is checked again after ``resolve()`` so a symlink cannot lead
+out. Plain relative paths may climb above the URDF's own folder (``../meshes/x.stl`` is the usual
+ROS layout) as long as they stay inside the repository; a ``package://`` path may not climb above
+its package.
+
+Expanded xacro: ``$(find pkg)`` writes ``/<package folder>`` relative to the folder the xacro was
+expanded in (``drop_root``), as the website does. With ``drop_root`` given, a reference of that
+form (``/rest`` or ``file:///rest``) is read from ``drop_root/rest`` only: it may not climb, and the
+same containment applies. Without ``drop_root`` such a reference is refused as before.
+"""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from defusedxml import ElementTree as ET
+
+BOUNDS_SUFFIXES = (".stl", ".obj")  # the website measures these two; others count as present only
+
+
+@dataclass
+class MeshInfo:
+    references: list[str] = field(default_factory=list)  # every visual mesh string, in file order
+    resolved: dict[str, Path] = field(default_factory=dict)  # reference -> file found
+    tier1_diagonals: dict[str, float] = field(default_factory=dict)
+    tier1_boxes: dict[str, tuple] = field(default_factory=dict)
+    extra_diagonals: dict[str, float] = field(default_factory=dict)
+    extra_boxes: dict[str, tuple] = field(default_factory=dict)
+    rejected: dict[str, str] = field(default_factory=dict)  # reference -> why it was not read
+    # com_outside only: tier1_boxes, plus for each link with no visual box its collision meshes' box
+    # (scaled and placed by the collision <origin>). Sizing never reads this; see _collision_box.
+    com_boxes: dict[str, tuple] = field(default_factory=dict)
+
+
+def _package_name(folder: Path) -> str | None:
+    manifest = folder / "package.xml"
+    if not manifest.is_file():
+        return None
+    try:
+        name = ET.parse(str(manifest)).getroot().find("name")
+    except Exception:
+        return None
+    return (name.text or "").strip() if name is not None else None
+
+
+def package_dir(model: Path, package: str, stop: Path) -> Path | None:
+    """The nearest folder at or above the model that is ROS package ``package``."""
+    stop = stop.resolve()
+    for folder in [model.parent, *model.parent.parents]:
+        if _package_name(folder) == package or folder.name == package:
+            return folder
+        if folder.resolve() == stop:
+            break
+    return None
+
+
+def _lexical_parts(text: str) -> list[str] | None:
+    """Path parts of a relative reference, or None for anything that is not one: empty, absolute,
+    a network share, a drive or stream (any ``:``). ``..`` is kept for the caller."""
+    text = text.replace("\\", "/")
+    if not text or text.startswith("/"):
+        return None
+    parts = [part for part in text.split("/") if part not in ("", ".")]
+    if not parts or any(":" in part for part in parts):
+        return None
+    return parts
+
+
+def _climbs(parts: list[str]) -> bool:
+    depth = 0
+    for part in parts:
+        depth += -1 if part == ".." else 1
+        if depth < 0:
+            return True
+    return False
+
+
+def _inside(path: Path, bases: list[Path]) -> bool:
+    """True when ``path`` lies in one of ``bases``, by text first (no file-system access), then
+    after ``resolve()`` so a symlink cannot lead out."""
+    text = os.path.normpath(os.path.abspath(str(path)))
+    if not any(text == base or text.startswith(base.rstrip(os.sep) + os.sep) for base in (os.path.normpath(os.path.abspath(str(b))) for b in bases)):
+        return False
+    try:
+        real = path.resolve()
+        return any(real == b.resolve() or real.is_relative_to(b.resolve()) for b in bases)
+    except (OSError, RuntimeError):
+        return False
+
+
+def _drop_parts(reference: str) -> list[str] | None:
+    """Parts of a ``/rest`` or ``file:///rest`` reference below the drop root, or None when it is not
+    one (a share, a drive, an empty path)."""
+    text = reference[len("file://"):] if reference.startswith("file://") else reference
+    text = text.replace("\\", "/")
+    if not text.startswith("/") or text.startswith("//"):
+        return None
+    return _lexical_parts(text[1:])
+
+
+def _is_drop_reference(reference: str) -> bool:
+    return reference.startswith("file://") or reference.replace("\\", "/").startswith("/")
+
+
+def unsafe_reason(reference: str, model: Path, roots: list[Path], repo_root: Path, drop_root: Path | None = None) -> str | None:
+    """Why a mesh reference must not be read, or None when it may be looked up."""
+    if drop_root is not None and _is_drop_reference(reference):
+        parts = _drop_parts(reference)
+        if parts is None:
+            return "path is absolute, a share or a drive"
+        if _climbs(parts):
+            return "path climbs above the folder the xacro was expanded in"
+        if not candidates(reference, model, roots, repo_root, drop_root):
+            return "path leads outside the repository"
+        return None
+    if reference.startswith("file://"):
+        return "file:// paths are not read"
+    if reference.startswith("package://"):
+        package, _, rest = reference[len("package://"):].partition("/")
+        if not package or ":" in package or "\\" in package or package in (".", ".."):
+            return "package name is not a plain name"
+        parts = _lexical_parts(rest)
+        if parts is None:
+            return "path is absolute, a share or a drive"
+        if _climbs(parts):
+            return "path climbs above its package"
+        return None
+    parts = _lexical_parts(reference)
+    if parts is None:
+        return "path is absolute, a share or a drive"
+    if not candidates(reference, model, roots, repo_root):
+        return "path leads outside the repository"
+    return None
+
+
+def candidates(reference: str, model: Path, roots: list[Path], repo_root: Path, drop_root: Path | None = None) -> list[Path]:
+    """Places to look, in order, keeping only those inside the repository or a mesh root."""
+    out: list[Path] = []
+    bases = [repo_root, *roots]
+    if drop_root is not None and _is_drop_reference(reference):
+        parts = _drop_parts(reference)
+        if parts is not None and not _climbs(parts):
+            out.append(drop_root.joinpath(*parts))
+    elif reference.startswith("file://"):
+        return []
+    elif reference.startswith("package://"):
+        package, _, rest = reference[len("package://"):].partition("/")
+        parts = _lexical_parts(rest)
+        if parts is None or _climbs(parts) or not package or ":" in package or "\\" in package or package in (".", ".."):
+            return []
+        owner = package_dir(model, package, repo_root)
+        search = [*roots, *([owner.parent] if owner is not None else []), repo_root]
+        if owner is not None:
+            out.append(owner.joinpath(*parts))
+        for root in search:
+            out += [root.joinpath(*parts), root.joinpath(package, *parts), root.parent.joinpath(package, *parts)]
+        # A repository kept as a folder inside its package (agx_arm_urdf/piper/meshes/x.stl under a
+        # root that holds piper/meshes/x.stl) is found by dropping the reference's leading folders one
+        # at a time, longest remaining suffix first, so the most specific match wins. Only suffixes of
+        # this reference are tried, so a sibling robot (piper_x) never supplies piper's file.
+        for drop in range(1, len(parts)):
+            out += [root.joinpath(*parts[drop:]) for root in search]
+    else:
+        parts = _lexical_parts(reference)
+        if parts is None:
+            return []
+        out.append(model.parent.joinpath(*parts))
+        for root in [*roots, repo_root]:
+            out.append(root.joinpath(*parts))
+    seen, unique = set(), []
+    for path in out:
+        key = os.path.normpath(str(path))
+        if key not in seen and _inside(path, bases):
+            seen.add(key)
+            unique.append(Path(key))
+    return unique
+
+
+def resolve(reference: str, model: Path, roots: list[Path], repo_root: Path, drop_root: Path | None = None) -> Path | None:
+    if unsafe_reason(reference, model, roots, repo_root, drop_root) is not None:
+        return None
+    return next((c for c in candidates(reference, model, roots, repo_root, drop_root) if c.is_file()), None)
+
+
+def _raw_box(path: Path):
+    """(low, high) of a mesh file in its own frame, or None if it cannot be read."""
+    if path.suffix.lower() not in BOUNDS_SUFFIXES:
+        return None
+    try:
+        import numpy as np
+        import trimesh
+
+        mesh = trimesh.load(str(path), force="mesh")
+        bounds = np.asarray(mesh.bounds, dtype=float)
+    except Exception:
+        return None
+    if bounds.shape != (2, 3) or not np.all(np.isfinite(bounds)):
+        return None
+    return tuple(float(v) for v in bounds[0]), tuple(float(v) for v in bounds[1])
+
+
+def measure(model: Path, extra_module, roots: list[Path], repo_root: Path, *, text: str | None = None,
+            drop_root: Path | None = None) -> MeshInfo:
+    """Resolve every visual mesh of a URDF and build the two bounds shapes the checks take.
+
+    Tier-1 (as the website): the first ``<visual>`` of a link, if it is a mesh, raw file box with no
+    scale or placement. Extra rows: the box around all visual meshes, scaled and placed, exactly as
+    ``model_checks_extra.mesh_bounds`` builds it.
+
+    ``text`` is the URDF to read instead of the file (an expanded xacro; paths still resolve from
+    ``model``'s folder) and ``drop_root`` the folder it was expanded in.
+    """
+    info = MeshInfo()
+    try:
+        tree = ET.fromstring(text) if text is not None else ET.parse(str(model)).getroot()
+    except Exception:
+        return info
+    cache: dict[Path, tuple | None] = {}
+
+    def box_of(path: Path):
+        if path not in cache:
+            cache[path] = _raw_box(path)
+        return cache[path]
+
+    com_fallback: dict[str, tuple] = {}
+    for link in tree.findall("link"):
+        name = link.get("name") or ""
+        placed = None
+        for index, visual in enumerate(link.findall("visual")):
+            mesh_el = visual.find("geometry/mesh")
+            if mesh_el is None or not mesh_el.get("filename"):
+                continue
+            reference = mesh_el.get("filename")
+            info.references.append(reference)
+            why = unsafe_reason(reference, model, roots, repo_root, drop_root)
+            if why is not None:
+                info.rejected[reference] = why
+                continue
+            found = resolve(reference, model, roots, repo_root, drop_root)
+            if found is None:
+                continue
+            info.resolved[reference] = found
+            raw = box_of(found)
+            if raw is None:
+                continue
+            low, high = raw
+            if index == 0:
+                diagonal = sum((high[i] - low[i]) ** 2 for i in range(3)) ** 0.5
+                info.tier1_diagonals[name] = diagonal
+                info.tier1_boxes[name] = (low, high, diagonal)
+            scale = extra_module._scale(mesh_el.get("scale"))
+            a = [low[i] * scale[i] for i in range(3)]
+            b = [high[i] * scale[i] for i in range(3)]
+            local_low = tuple(min(a[i], b[i]) for i in range(3))
+            local_high = tuple(max(a[i], b[i]) for i in range(3))
+            xyz, rpy = extra_module._origin(visual)
+            placed = extra_module._union(placed, extra_module.place_box(local_low, local_high, xyz, rpy))
+        if placed is not None:
+            diagonal = extra_module._diagonal(placed)
+            info.extra_diagonals[name] = diagonal
+            info.extra_boxes[name] = (placed[0], placed[1], diagonal)
+        else:
+            fallback = _collision_box(link, model, roots, repo_root, drop_root, box_of, extra_module)
+            if fallback is not None:
+                com_fallback[name] = fallback
+    info.com_boxes = {**info.tier1_boxes, **com_fallback}
+    return info
+
+
+def _collision_box(link, model, roots, repo_root, drop_root, box_of, extra_module):
+    """The box around a link's collision meshes, scaled and placed as its visual meshes are, or None.
+
+    Used for com_outside alone, and only where the link's visual meshes gave no box (Collada .dae
+    visuals, which MuJoCo does not read). Collada is not parsed here: it has no unit, node matrices
+    or up_axis handled, so a half-read file would give wrong bounds. A collision mesh that is not
+    STL or OBJ, or that cannot be read, gives nothing. Collision references are not added to
+    ``references``/``resolved``, so mesh_missing and the unsafe-path row do not change.
+    """
+    placed = None
+    for collision in link.findall("collision"):
+        mesh_el = collision.find("geometry/mesh")
+        if mesh_el is None or not mesh_el.get("filename"):
+            continue
+        reference = mesh_el.get("filename")
+        if unsafe_reason(reference, model, roots, repo_root, drop_root) is not None:
+            continue
+        found = resolve(reference, model, roots, repo_root, drop_root)
+        raw = box_of(found) if found is not None else None
+        if raw is None:
+            continue
+        low, high = raw
+        scale = extra_module._scale(mesh_el.get("scale"))
+        a = [low[i] * scale[i] for i in range(3)]
+        b = [high[i] * scale[i] for i in range(3)]
+        local_low = tuple(min(a[i], b[i]) for i in range(3))
+        local_high = tuple(max(a[i], b[i]) for i in range(3))
+        xyz, rpy = extra_module._origin(collision)
+        placed = extra_module._union(placed, extra_module.place_box(local_low, local_high, xyz, rpy))
+    if placed is None:
+        return None
+    return (placed[0], placed[1], extra_module._diagonal(placed))

@@ -1,0 +1,338 @@
+"""``robocad-check``: run RoboCAD's robot-model checks over files in a repository.
+
+Exit codes: 0 no blocking findings; 1 a row at or above ``--fail-on`` (with ``--baseline``: one
+not in the baseline); 2 a file could not be checked, or bad usage. ``--fix`` does not change the exit code: it is set by the findings in the
+files as they are, not by the corrected copies.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import inspect
+import sys
+from pathlib import Path
+
+from robocad_check import __version__, baseline, core, datasheet, engine, fixer, isaac_cfg, meshes, report
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="robocad-check",
+        description=(
+            "Physics checks for URDF, MJCF and USD robot models (mass, inertia, joints, meshes, tree). "
+            "USD needs the [usd] extra: pip install 'robocad-check[usd]'."
+        ),
+    )
+    parser.add_argument("paths", nargs="*", help="files, folders or globs relative to --root (default: the whole root)")
+    parser.add_argument("--root", default=".", help="repository root; output paths are relative to it (default: .)")
+    parser.add_argument("--mesh-root", action="append", default=[], help="extra folder to search for meshes (repeatable)")
+    parser.add_argument("--exclude", action="append", default=[], help="glob of root-relative paths to leave out (repeatable)")
+    parser.add_argument("--changed-since", default=None, metavar="REF", help="only models changed since REF, or whose meshes changed")
+    parser.add_argument("--fail-on", choices=("fail", "warn", "never"), default="fail", help="lowest row status that fails the run (default: fail)")
+    parser.add_argument("--json", dest="json_out", default=None, metavar="PATH", help="write the JSON report here")
+    parser.add_argument("--sarif", default=None, metavar="PATH", help="write SARIF 2.1.0 here")
+    parser.add_argument("--markdown", default=None, metavar="PATH", help="write the Markdown summary here")
+    parser.add_argument(
+        "--sarif-uri-prefix", default="", metavar="FOLDER",
+        help="repository-relative folder put in front of SARIF paths, when --root is a subfolder of the repository",
+    )
+    parser.add_argument("--junit", default=None, metavar="PATH", help="write JUnit XML here (one testcase per check row)")
+    parser.add_argument(
+        "--baseline", default=None, metavar="PATH",
+        help="a baseline file (from --write-baseline): findings in it are reported but do not fail the run",
+    )
+    parser.add_argument(
+        "--write-baseline", default=None, metavar="PATH",
+        help="write every current fail and warn finding to PATH as the new baseline, then judge the run against it",
+    )
+    parser.add_argument("-q", "--quiet", action="store_true", help="print nothing but errors")
+    parser.add_argument(
+        "--compare", default=None, metavar="PATH",
+        help="the same robot in the other format (MJCF for a URDF, URDF for an MJCF), inside --root; adds the "
+             "urdf_vs_mjcf and urdf_vs_mjcf_joints rows. Needs exactly one model file",
+    )
+    # Corrected-file output. Fixers register under the robocad_check.fixers entry-point group as
+    # fix(path: Path, rows: list[dict], out_dir: Path, *, mesh_boxes=None) -> {"written", "diff",
+    # "sentences"}; the built-in one (robocad_check.fixer) always runs.
+    parser.add_argument("--fix", action="store_true", help="write a corrected copy and a .diff for each file with a fix that can be computed")
+    parser.add_argument("--fix-dir", default="robocad-fixed", help="where --fix writes, mirroring the folders under --root (default: robocad-fixed)")
+    parser.add_argument("--version", action="version", version=f"robocad-check {__version__}")
+    return parser
+
+
+def _write(path: str | None, text: str) -> None:
+    if path:
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+
+
+def gen_cfg_main(argv: list[str]) -> int:
+    """``robocad-check gen-cfg ROBOT.urdf``: write an Isaac Lab ArticulationCfg module."""
+    parser = argparse.ArgumentParser(prog="robocad-check gen-cfg", description="Write an Isaac Lab ArticulationCfg for a URDF. Not run in Isaac Lab: see the file header.")
+    parser.add_argument("urdf")
+    parser.add_argument("--out", default=None, metavar="PATH", help="write here (default: print to stdout)")
+    parser.add_argument("--stiffness", type=float, default=None, help="actuator stiffness for every joint (required unless --gain-rule)")
+    parser.add_argument("--damping", type=float, default=None, help="actuator damping for every joint (required unless --gain-rule)")
+    parser.add_argument("--gain-rule", choices=("effort",), default=None, help="placeholder gains from the effort limit; labelled in the file")
+    parser.add_argument("--asset-path", default=None, help="URDF path written into the spawn config (default: the URDF file name)")
+    parser.add_argument("--floating-base", action="store_true", help="do not fix the base link")
+    parser.add_argument("--keep-fixed-joints", action="store_true", help="do not merge fixed joints")
+    args = parser.parse_args(argv)
+    urdf = Path(args.urdf)
+    if not urdf.is_file():
+        print(f"robocad-check gen-cfg: {args.urdf!r} is not a file", file=sys.stderr)
+        return 2
+    try:
+        text = isaac_cfg.generate(
+            urdf,
+            asset_path=args.asset_path or urdf.name,
+            stiffness=args.stiffness,
+            damping=args.damping,
+            gain_rule=args.gain_rule,
+            fix_base=not args.floating_base,
+            merge_fixed_joints=not args.keep_fixed_joints,
+        )
+    except isaac_cfg.CfgError as exc:
+        print(f"robocad-check gen-cfg: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        print(f"robocad-check gen-cfg: cannot read {args.urdf!r}: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+    if args.out:
+        _write(args.out, text)
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
+def check_cfg_main(argv: list[str]) -> int:
+    """``robocad-check check-cfg ROBOT.urdf ROBOT_cfg.py``: check an ArticulationCfg file against its URDF."""
+    parser = argparse.ArgumentParser(prog="robocad-check check-cfg", description="Check an Isaac Lab ArticulationCfg file against its URDF.")
+    parser.add_argument("urdf")
+    parser.add_argument("cfg")
+    parser.add_argument("--json", dest="json_out", default=None, metavar="PATH", help="write the rows as JSON here")
+    parser.add_argument("-q", "--quiet", action="store_true")
+    args = parser.parse_args(argv)
+    result = isaac_cfg.check_cfg(Path(args.urdf), Path(args.cfg))
+    if args.json_out:
+        _write(args.json_out, json.dumps(result, indent=2) + "\n")
+    if not args.quiet:
+        for row in result["checks"]:
+            print(f"{row['status']:<6} {row['id']:<14} {row['explanation']}")
+        print(f"exit {result['exit_code']}")
+    return result["exit_code"]
+
+
+def datasheet_main(argv: list[str]) -> int:
+    """``robocad-check datasheet ROBOT.urdf SPEC.json``: a URDF against one cited maker-spec file."""
+    parser = argparse.ArgumentParser(prog="robocad-check datasheet", description="Check a URDF against a cited maker-spec file (mass, joint limits, reach).")
+    parser.add_argument("urdf")
+    parser.add_argument("spec")
+    parser.add_argument("--json", dest="json_out", default=None, metavar="PATH", help="write the rows as JSON here")
+    parser.add_argument("-q", "--quiet", action="store_true")
+    args = parser.parse_args(argv)
+    result = datasheet.check(Path(args.urdf), Path(args.spec))
+    if args.json_out:
+        _write(args.json_out, json.dumps(result, indent=2, default=str) + "\n")
+    if not args.quiet:
+        print(f"robot {result['robot'] or '?'}")
+        for row in result["checks"]:
+            print(f"{row['status']:<7} {row['id']:<12} {row['explanation']}")
+        print(f"exit {result['exit_code']}")
+    return result["exit_code"]
+
+
+SUBCOMMANDS = {"gen-cfg": gen_cfg_main, "check-cfg": check_cfg_main, "datasheet": datasheet_main}
+
+
+def _fixers() -> dict:
+    """name -> callable. The built-in fixer is always there (also when run from source, with no
+    entry points installed) and is looked up at call time; plugins add to it."""
+    found = {"builtin": lambda *a, **k: fixer.fix(*a, **k)}
+    for name, entry in core._plugins("robocad_check.fixers").items():
+        if name != "builtin":
+            found[name] = entry.load()
+    return found
+
+
+def _accepts(func, name: str) -> bool:
+    """True when ``func`` takes keyword ``name`` (or **kwargs)."""
+    try:
+        params = inspect.signature(func).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == name or p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
+
+
+def _run_fixers(fixers: dict, files: list, root: Path, mesh_roots: list[Path], fix_dir: Path) -> dict[str, list[str]]:
+    """Run every fixer on each checked file; corrected copies go to ``fix_dir`` under the file's
+    root-relative folder. Returns the fix sentences per file. The note names the copy relative to
+    ``--fix-dir`` so no local path lands in the reports."""
+    sentences: dict[str, list[str]] = {}
+    for item in files:
+        if item.status != "checked" or not item.rows:
+            continue
+        if item.format == "mjcf" and any(row.get("id") == "mesh_path_unsafe" for row in item.rows):
+            continue  # MuJoCo was not run on it; the fixer would read the same paths
+        path = root / item.path
+        boxes = frame_boxes = None
+        if item.format == "urdf":
+            measured = meshes.measure(path, engine.extra_module(), mesh_roots, root)
+            boxes = measured.extra_boxes or None
+            frame_boxes = measured.com_boxes or None  # the boxes the CoM rows (inertia_frame) use
+        out_dir = fix_dir.joinpath(*Path(item.path).parent.parts)
+        for name, run_fix in fixers.items():
+            try:
+                kwargs = {"mesh_boxes": boxes}
+                if _accepts(run_fix, "frame_mesh_boxes"):  # plugin fixers written before 9 Dec lack it
+                    kwargs["frame_mesh_boxes"] = frame_boxes
+                result = run_fix(path, item.rows, out_dir, **kwargs)
+            except Exception as exc:
+                print(f"robocad-check: fixer {name} failed on {item.path}: {type(exc).__name__}: {exc}", file=sys.stderr)
+                item.note = (item.note + " " if item.note else "") + f"Fixer {name} failed: {type(exc).__name__}."
+                continue
+            sentences.setdefault(item.path, []).extend(result.get("sentences") or [])
+            if result.get("written"):
+                shown = item.path
+                item.note = (item.note + " " if item.note else "") + f"Fixed copy in --fix-dir: {shown} and {shown}.diff."
+    return sentences
+
+
+def _compare_path(text: str, root: Path, mesh_roots: list[Path], candidates: list[Path]) -> tuple[Path | None, str]:
+    """The --compare file, or the reason it cannot be used. It must sit inside --root (it comes from
+    the same pull request as the model), be a URDF or MJCF, and pair with exactly one model file."""
+    given = Path(text)
+    path = given if given.is_absolute() else root / given
+    try:
+        resolved = path.resolve()
+        resolved.relative_to(root.resolve())
+    except (OSError, ValueError):
+        return None, "the file must be inside --root"
+    if not resolved.is_file():
+        return None, "file not found"
+    if resolved.suffix.lower() not in (".urdf", ".xml", ".mjcf"):
+        return None, "must be a URDF or MJCF file"
+    if len(candidates) != 1:
+        return None, f"needs exactly one model file to compare with; {len(candidates)} matched"
+    if candidates[0].suffix.lower() in core.USD_SUFFIXES:
+        return None, "works with URDF, MJCF and xacro models, not USD"
+    if resolved.suffix.lower() in (".xml", ".mjcf") and core.mjcf_unsafe_paths(resolved, root, mesh_roots):
+        return None, "the MJCF names paths outside the repository, so MuJoCo was not run on it"
+    return resolved, ""
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if raw and raw[0] in SUBCOMMANDS:
+        return SUBCOMMANDS[raw[0]](raw[1:])
+    args = build_parser().parse_args(argv)
+    root = Path(args.root)
+    core.forget_xacro_drops()  # a new run reads the folder again
+    if not root.is_dir():
+        print(f"robocad-check: root {args.root!r} is not a folder", file=sys.stderr)
+        return 2
+    fixers = _fixers() if args.fix else {}
+    mesh_roots = [Path(p) if Path(p).is_absolute() else root / p for p in args.mesh_root]
+
+    # A typo or a non-model path must not pass silently: every explicit path has to name a model file.
+    unmatched = [item for item in args.paths if not any(core.is_model(p) for p in core.collect([item], root, args.exclude))]
+    if unmatched:
+        for item in unmatched:
+            print(f"robocad-check: no model file matched: {item}", file=sys.stderr)
+        return 2
+    prefix = args.sarif_uri_prefix.replace("\\", "/")
+    parts = [p for p in prefix.split("/") if p not in ("", ".")]
+    if prefix.startswith("/") or any(p == ".." or ":" in p for p in parts):
+        print(f"robocad-check: --sarif-uri-prefix {args.sarif_uri_prefix!r} must be a relative folder inside the repository", file=sys.stderr)
+        return 2
+    known = None
+    if args.baseline and not args.write_baseline:
+        try:
+            known = baseline.load(Path(args.baseline))
+        except baseline.BaselineError as exc:
+            print(f"robocad-check: --baseline {args.baseline}: {exc}", file=sys.stderr)
+            return 2
+    candidates = [p for p in core.collect(args.paths, root, args.exclude) if core.is_model(p)]
+    if not candidates:
+        print(f"robocad-check: no model file found under --root {args.root}", file=sys.stderr)
+        return 2
+    selection = {"mode": "all", "base": None, "note": "", "sarif_covers": "all matched files"}
+    selected = candidates
+    if args.changed_since:
+        changed = core.changed_since(args.changed_since, root)
+        if changed is None:
+            selection.update(base=args.changed_since, note=f"Could not diff against {args.changed_since}; checked every matching file.")
+        else:
+            # A model is selected when it changed, or when any path one of its meshes could live at
+            # changed: that includes a mesh deleted or renamed away, which no longer resolves.
+            selected = [p for p in candidates if core.rel(p, root) in changed or core.mesh_paths(p, root, mesh_roots) & changed]
+            selection.update(
+                mode="changed", base=args.changed_since,
+                note=f"Checked {len(selected)} of {len(candidates)} model file(s): those changed since {args.changed_since[:12]} or using a changed mesh.",
+            )
+
+    # Every matched file is checked, because code scanning treats each SARIF upload as the whole
+    # picture for its category: a SARIF holding only the changed files would mark the alerts on
+    # every other model as fixed. The exit code, Markdown and JSON cover the selected files only.
+    compare = None
+    if args.compare:
+        compare, problem = _compare_path(args.compare, root, mesh_roots, candidates)
+        if problem:
+            print(f"robocad-check: --compare {args.compare}: {problem}", file=sys.stderr)
+            return 2
+    every = [r for r in (core.check_file(p, root, mesh_roots, compare=compare) for p in candidates) if r is not None]
+    keep = {core.rel(p, root) for p in selected}
+    files = [r for r in every if r.path in keep]
+
+    fix_sentences: dict[str, list[str]] = {}
+    if fixers:
+        fix_sentences = _run_fixers(fixers, files, root, mesh_roots, Path(args.fix_dir))
+
+    if args.write_baseline:
+        # Every matched file, as the SARIF: a changed-only run must not drop the other files' entries.
+        _write(args.write_baseline, baseline.dumps(every))
+        known = baseline.load(Path(args.write_baseline))
+    baseline_info = baseline.apply(every, known, scope=keep) if known is not None else None
+
+    blocking = {"fail": {"fail"}, "warn": {"fail", "warn"}, "never": set()}[args.fail_on]
+    statuses = {row.get("status") for item in files for row in item.rows if row.get("baseline") != "unchanged"}
+    if any(item.status == "error" for item in files):
+        code = 2
+    elif statuses & blocking:
+        code = 1
+    else:
+        code = 0
+
+    engine_info = {"mode": engine.MODE, "sha256": core.engine_hashes()}
+    _write(args.json_out, report.dumps(report.to_json(files, exit_code=code, fail_on=args.fail_on, selection=selection, engine=engine_info, baseline=baseline_info)))
+    _write(args.sarif, report.dumps(report.to_sarif(every, uri_prefix="/".join(parts))))
+    _write(args.junit, report.to_junit(files, fail_on=args.fail_on))
+    markdown = report.to_markdown(files, exit_code=code, fail_on=args.fail_on, selection=selection, baseline=baseline_info)
+    _write(args.markdown, markdown)
+    if not args.quiet:
+        for item in files:
+            if item.status != "checked":
+                print(f"{item.status:<8} {item.path}: {item.note}")
+                continue
+            print(f"checked  {item.path}: {item.count('fail')} fail, {item.count('warn')} warn, {item.count('pass')} pass")
+            for row in item.rows:
+                if row.get("status") in ("fail", "warn"):
+                    locations = row.get("locations", [])[:5]
+                    if item.format == "usd":  # a prim has no line number in the console: name it only
+                        where = ", ".join(loc["name"] or "file" for loc in locations)
+                    else:
+                        where = ", ".join(f"{loc['name'] or 'file'}:{loc['line']}" for loc in locations)
+                    print(f"  {row['status']:<5} {row['id']:<20} {row.get('explanation', '')} [{where}]")
+            for sentence in fix_sentences.get(item.path, []):
+                print(f"  fix   {sentence}")
+        if selection["note"]:
+            print(selection["note"])
+        if baseline_info is not None:
+            print(f"baseline: {baseline_info['new']} new, {baseline_info['unchanged']} known, {len(baseline_info['fixed'])} no longer found")
+        print(f"exit {code}")
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

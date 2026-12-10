@@ -1,0 +1,119 @@
+# robocad-check
+
+Physics checks for robot model files, as a command for CI. It reads URDF, MJCF, xacro and USD and reports what a simulator would get wrong: link mass and inertia, joint axes and limits, effort and velocity, meshes, and the kinematic tree. These are the same checks the RoboCAD browser checker runs.
+
+```bash
+pip install "robocad-check[mjcf]"        # [mjcf] adds MuJoCo for MJCF files; [usd] adds usd-core for USD
+robocad-check robots/ --sarif results.sarif --junit junit.xml --markdown summary.md --json report.json
+```
+
+Every fail and warn row points at the `<link>`, `<joint>` or `<body>` it is about, with its line number. A check that could not run says so; it is never counted as a pass.
+
+Exit codes: `0` no blocking findings, `1` a row at or above `--fail-on` (default `fail`), `2` a file could not be checked, or bad usage.
+
+## Options
+
+| Flag | What it does |
+|---|---|
+| `--root DIR` | Repository root. Output paths are relative to it. |
+| `--fail-on LEVEL` | Lowest row status that fails the run: `fail` (default), `warn` or `never`. |
+| `--changed-since REF` | Only models changed since a git ref, or whose meshes changed. |
+| `--mesh-root DIR` | Extra folder to search for meshes (repeatable). |
+| `--exclude GLOB` | Leave out matching paths (repeatable). |
+| `--compare PATH` | The same robot in the other format (MJCF for a URDF, URDF for an MJCF). Adds the `urdf_vs_mjcf` rows. Needs exactly one model file. |
+| `--fix` | Write a corrected copy and a `.diff` for each file with a fix that can be computed, under `--fix-dir` (default `robocad-fixed`). The originals are never changed. |
+| `--sarif`, `--junit`, `--markdown`, `--json` | Write each output to a path. |
+| `--baseline PATH` | Findings in this file are still reported, but do not fail the run. |
+| `--write-baseline PATH` | Write every current fail and warn finding to a baseline file. |
+
+## Baseline: fail only on new findings
+
+An existing robot usually has known findings. Record them once and commit the file:
+
+```bash
+robocad-check --write-baseline .robocad-baseline.json
+git add .robocad-baseline.json
+```
+
+Then run with `--baseline .robocad-baseline.json`. A finding is one file, check, element and status. Line numbers and measured values are not part of it, so moving lines does not make a finding new; a warn that becomes a fail does. Baselined findings show in the summary as `(baseline)`, in SARIF as `baselineState: unchanged`, and in JUnit as skipped. Baselined findings that are gone are listed so you can drop them; they never fail the run.
+
+## Meshes and paths
+
+`package://pkg/rest` is looked up in the ROS package that owns the URDF (the nearest folder above it with a `package.xml` named `pkg`, or a folder named `pkg`), then in each `--mesh-root`, then the repository root. A mesh counts only if its own path resolves. Only `.stl` and `.obj` meshes are measured for the size-based checks.
+
+Model files in a pull request are untrusted, so a mesh or asset path is read only when it stays inside the repository or a `--mesh-root`. `file://`, absolute, drive, network-share and climbing paths fail a `mesh_path_unsafe` row and are not read. For MJCF, every `file` attribute, cube-texture face and compiler folder in the model and its includes is screened before MuJoCo sees the file; MuJoCo is not run on a model that names an outside path or that the screen cannot read.
+
+USD (`.usd`, `.usda`, `.usdc`, `.usdz`) is checked when the `[usd]` extra is installed; without it those files are reported as skipped with the install hint. Every reference and sublayer is resolved before a stage is opened; one that points outside the repository or a `--mesh-root` fails the file (exit 2).
+
+## GitHub Action
+
+This repository is also a GitHub Action. It installs robocad-check from PyPI at a pinned version and runs it on the models a push or pull request touches: pass or fail on the job, a summary in the job summary, SARIF so findings show as code-scanning alerts on the right line, JUnit XML, and optionally one pull request comment that updates in place.
+
+```yaml
+# .github/workflows/robot-ci.yml
+name: Robot model check
+on: [push, pull_request]
+permissions:
+  contents: read
+  security-events: write   # SARIF upload
+  pull-requests: write     # only for comment: "true"
+jobs:
+  robot-model-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # lets the check see what changed
+      - uses: satyamdas03/robocad-check@v1
+        with:
+          baseline: .robocad-baseline.json   # optional: fail only on new findings
+          comment: "true"
+```
+
+A fuller example is in `examples/robot-ci.yml`.
+
+| Input | Default | What it does |
+|---|---|---|
+| `version` | `0.1.0` | robocad-check version installed from PyPI. |
+| `working-directory` | `.` | Folder to run in. `paths`, `mesh-roots`, `exclude` and `baseline` are relative to it. SARIF paths stay relative to the repository. |
+| `paths` | `.` | Files, folders or globs to check (space or newline separated). |
+| `changed-only` | `true` | Pass or fail and the summary cover only models changed in this push or pull request, or whose meshes changed. A new branch, or a base git cannot diff, covers every model. SARIF always covers every matched model, because code scanning closes alerts missing from an upload. |
+| `fail-on` | `fail` | `fail`, `warn` or `never`. |
+| `baseline` | | Committed baseline file. Only findings not in it fail the job. A missing or broken baseline is an error (exit code 2), not a pass. |
+| `mesh-roots` | | Extra folders to search for meshes, one per line. |
+| `exclude` | | Globs of paths to leave out, one per line. |
+| `mjcf` | `true` | Install MuJoCo so MJCF files can be checked. |
+| `comment` | `false` | Post or update one pull request comment. Skipped on fork pull requests, whose token cannot write. |
+| `upload-sarif` | `true` | Upload SARIF to code scanning. Private repositories need GitHub Advanced Security; the step may fail without failing the job. |
+| `python-version` | `3.12` | Python for the checks (3.10 or newer). |
+| `package` | | Install this instead of the PyPI release (a wheel path, URL or folder). For testing a build. |
+
+Outputs: `exit-code` (0 clean, 1 findings, 2 a file or the baseline could not be read), `verdict`, `fails`, `warns`, and the paths `json`, `sarif`, `junit`, `markdown`.
+
+In the Action, `.xacro` files are skipped (run xacro in an earlier step and check the URDF it writes), `.xml` files are checked only when their root is `<mujoco>`, and USD needs `robocad-check[usd]`, which the Action does not install.
+
+## Isaac Lab ArticulationCfg
+
+```bash
+robocad-check gen-cfg robot.urdf --stiffness 20 --damping 1 --out robot_cfg.py
+robocad-check check-cfg robot.urdf robot_cfg.py --json cfg_report.json
+```
+
+`gen-cfg` writes a Python `ROBOT_CFG = ArticulationCfg(...)` module: a `UrdfFileCfg` spawn, one `ImplicitActuatorCfg` per actuated joint with explicit `stiffness` and `damping` (never `None`), URDF effort and velocity limits, and an `init_state` for every joint. Gains are required: pass `--stiffness` and `--damping`, or `--gain-rule effort` for a labelled placeholder (`1.1 x effort`, `0.04 x stiffness`, a competitor's convention, not an Isaac Lab source). The file header pins the Isaac Lab API page it targets (main branch, fetched 5 Dec 2026).
+
+**Not run in Isaac Lab.** The generated file is never imported here. Load it in an Isaac Lab install before calling it tested.
+
+`check-cfg` parses the file with `ast` (never runs it) and checks joint-name patterns against the URDF, numeric gains, positive limits, `init_state` coverage, and a heuristic flag for URDF limits beyond 2 pi (a possible 57.3 degree/radian factor).
+
+## Cited maker-spec check
+
+```bash
+robocad-check datasheet robot.urdf specs/robots/franka_panda.json --json datasheet_report.json
+```
+
+A spec file (`schema: robocad-datasheet/1`) holds each value with a `source` (`url`, `retrieved` date, `quote` of fewer than 15 words). A value with no source is refused. A `null` value is reported as "needs source" and never passes. Checks: total mass against the URDF link sum (2%), per-joint effort and velocity against the URDF limits (1%), and reach from sampled forward kinematics (10%).
+
+## Plug-in points
+
+- More formats: entry-point group `robocad_check.readers`, name = file suffix (e.g. `.usd`), object `reader(path, context) -> {"format": str, "rows": [...]}`.
+- More fixers: entry-point group `robocad_check.fixers`, object `fix(path, rows, out_dir, *, mesh_boxes=None) -> {"written", "diff", "sentences"}`. The built-in fixer is `robocad_check.fixer:fix`.

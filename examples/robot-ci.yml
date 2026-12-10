@@ -1,0 +1,37 @@
+# Copy to .github/workflows/robot-ci.yml in your robot repository.
+# Checks the URDF and MJCF files a push or pull request touches.
+name: Robot model check
+
+on:
+  push:
+    paths: ["**/*.urdf", "**/*.xml", "**/*.mjcf", "**/*.stl", "**/*.obj", ".robocad-baseline.json"]
+  pull_request:
+    paths: ["**/*.urdf", "**/*.xml", "**/*.mjcf", "**/*.stl", "**/*.obj", ".robocad-baseline.json"]
+
+permissions:
+  contents: read
+  security-events: write   # SARIF upload: findings as code-scanning alerts on the right line
+  pull-requests: write     # only needed with comment: "true"
+
+jobs:
+  robot-model-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # lets the check see what changed
+      - uses: satyamdas03/robocad-check@v1
+        id: robocad
+        with:
+          fail-on: fail        # or warn, or never
+          comment: "true"      # one summary comment on the pull request, updated in place
+          # baseline: .robocad-baseline.json   # fail only on findings not in this file
+          # working-directory: robots/arm      # run in a subfolder
+          # mesh-roots: |                      # extra folders to search for package:// meshes
+          #   third_party/meshes
+      # Optional: keep the JUnit report with the run.
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: robocad-check-junit
+          path: ${{ steps.robocad.outputs.junit }}

@@ -1,0 +1,223 @@
+name: RoboCAD model check
+description: Physics checks for URDF and MJCF robot models on every push and pull request.
+author: RoboCAD
+branding:
+  icon: check-square
+  color: blue
+
+inputs:
+  version:
+    description: robocad-check version installed from PyPI. Pinned; change it to upgrade.
+    required: false
+    default: "0.1.0"
+  working-directory:
+    description: Folder inside the repository to run in. paths, mesh-roots, exclude and baseline are relative to it.
+    required: false
+    default: "."
+  paths:
+    description: Files, folders or globs to check, one per line or space separated. Default is the whole working directory.
+    required: false
+    default: "."
+  changed-only:
+    description: "'true' checks only models changed in this push or pull request (or whose meshes changed). 'false' checks every match."
+    required: false
+    default: "true"
+  fail-on:
+    description: "Lowest row status that fails the job: fail, warn or never."
+    required: false
+    default: "fail"
+  mesh-roots:
+    description: Extra folders to search for meshes, one per line.
+    required: false
+    default: ""
+  exclude:
+    description: Globs of paths (relative to working-directory) to leave out, one per line.
+    required: false
+    default: ""
+  baseline:
+    description: "Path of a committed baseline file (robocad-check --write-baseline). Findings in it are reported but do not fail the job; only new ones do."
+    required: false
+    default: ""
+  mjcf:
+    description: "'true' installs MuJoCo so MJCF files can be checked."
+    required: false
+    default: "true"
+  comment:
+    description: "'true' posts or updates one pull request comment with the summary. Needs pull-requests: write."
+    required: false
+    default: "false"
+  upload-sarif:
+    description: "'true' uploads SARIF so findings show as code-scanning alerts on the right line. Needs security-events: write."
+    required: false
+    default: "true"
+  python-version:
+    description: Python used to run the checks.
+    required: false
+    default: "3.12"
+  package:
+    description: "Install this instead of robocad-check from PyPI: a wheel path, a URL or a folder (for testing a build). Use version to pick a PyPI release."
+    required: false
+    default: ""
+  token:
+    description: Token for the pull request comment.
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  verdict:
+    description: "pass (exit 0), fail (exit 1: findings at or above fail-on) or error (exit 2: a file could not be checked)."
+    value: ${{ steps.check.outputs.verdict }}
+  violations:
+    description: Number of rows with status fail or warn.
+    value: ${{ steps.check.outputs.violations }}
+  sarif-path:
+    description: Path of the SARIF 2.1.0 file (same file as the sarif output).
+    value: ${{ steps.check.outputs.sarif }}
+  exit-code:
+    description: "0 clean, 1 findings at or above fail-on, 2 a file could not be checked."
+    value: ${{ steps.check.outputs.exit-code }}
+  fails:
+    description: Number of fail rows.
+    value: ${{ steps.check.outputs.fails }}
+  warns:
+    description: Number of warn rows.
+    value: ${{ steps.check.outputs.warns }}
+  json:
+    description: Path of the JSON report.
+    value: ${{ steps.check.outputs.json }}
+  sarif:
+    description: Path of the SARIF file.
+    value: ${{ steps.check.outputs.sarif }}
+  markdown:
+    description: Path of the Markdown summary.
+    value: ${{ steps.check.outputs.markdown }}
+  junit:
+    description: Path of the JUnit XML report (one testcase per check row).
+    value: ${{ steps.check.outputs.junit }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v7
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install robocad-check
+      shell: bash
+      env:
+        RC_PACKAGE: ${{ inputs.package }}
+        RC_MJCF: ${{ inputs.mjcf }}
+        RC_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        extras=""
+        if [ "$RC_MJCF" = "true" ]; then extras="[mjcf]"; fi
+        if [ -n "$RC_PACKAGE" ]; then
+          spec="${RC_PACKAGE}${extras}"
+        else
+          spec="robocad-check${extras}==${RC_VERSION}"
+        fi
+        python -m pip install --disable-pip-version-check --quiet "$spec"
+        robocad-check --version
+
+    - name: Check robot models
+      id: check
+      shell: bash
+      env:
+        RC_PATHS: ${{ inputs.paths }}
+        RC_CHANGED_ONLY: ${{ inputs.changed-only }}
+        RC_FAIL_ON: ${{ inputs.fail-on }}
+        RC_MESH_ROOTS: ${{ inputs.mesh-roots }}
+        RC_EXCLUDE: ${{ inputs.exclude }}
+        RC_WORKDIR: ${{ inputs.working-directory }}
+        RC_BASELINE: ${{ inputs.baseline }}
+        RC_EVENT: ${{ github.event_name }}
+        RC_PR_BASE: ${{ github.event.pull_request.base.sha }}
+        RC_PUSH_BEFORE: ${{ github.event.before }}
+      run: |
+        set -uo pipefail
+        out="${RUNNER_TEMP:-/tmp}/robocad-check"
+        mkdir -p "$out"
+        workdir="${RC_WORKDIR:-.}"
+        cd "$workdir" || { echo "::error::working-directory '$workdir' does not exist"; exit 1; }
+        args=(--fail-on "$RC_FAIL_ON" --json "$out/report.json" --sarif "$out/results.sarif" --markdown "$out/summary.md" --junit "$out/junit.xml")
+        # SARIF paths must be relative to the repository root, not to working-directory.
+        prefix="${workdir#./}"
+        if [ -n "$prefix" ] && [ "$prefix" != "." ]; then args+=(--sarif-uri-prefix "$prefix"); fi
+        if [ -n "$RC_BASELINE" ]; then args+=(--baseline "$RC_BASELINE"); fi
+        while IFS= read -r line; do [ -n "$line" ] && args+=(--mesh-root "$line"); done <<< "$RC_MESH_ROOTS"
+        while IFS= read -r line; do [ -n "$line" ] && args+=(--exclude "$line"); done <<< "$RC_EXCLUDE"
+        base=""
+        if [ "$RC_CHANGED_ONLY" = "true" ]; then
+          if [ "$RC_EVENT" = "pull_request" ] || [ "$RC_EVENT" = "pull_request_target" ]; then
+            base="$RC_PR_BASE"
+          elif [ "$RC_EVENT" = "push" ] && [ -n "$RC_PUSH_BEFORE" ] && [ "$RC_PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
+            base="$RC_PUSH_BEFORE"
+          fi
+        fi
+        if [ -n "$base" ]; then
+          git cat-file -e "$base^{commit}" 2>/dev/null || git fetch --no-tags --quiet --depth=1 origin "$base" || true
+          args+=(--changed-since "$base")
+        fi
+        read -r -a paths <<< "$(printf '%s' "$RC_PATHS" | tr '\n' ' ')"
+        code=0
+        robocad-check "${args[@]}" -- "${paths[@]}" || code=$?
+        if [ -f "$out/summary.md" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then cat "$out/summary.md" >> "$GITHUB_STEP_SUMMARY"; fi
+        counts=$(python -c "import json,sys; t=json.load(open(sys.argv[1]))['totals']; print(t['fail'], t['warn'])" "$out/report.json" 2>/dev/null || echo "0 0")
+        {
+          fails=${counts% *}
+          warns=${counts#* }
+          case "$code" in 0) verdict=pass ;; 1) verdict=fail ;; *) verdict=error ;; esac
+          echo "exit-code=$code"
+          echo "verdict=$verdict"
+          echo "fails=$fails"
+          echo "warns=$warns"
+          echo "violations=$((fails + warns))"
+          echo "json=$out/report.json"
+          echo "sarif=$out/results.sarif"
+          echo "markdown=$out/summary.md"
+          echo "junit=$out/junit.xml"
+        } >> "$GITHUB_OUTPUT"
+        exit 0
+
+    - name: Comment on the pull request
+      if: ${{ always() && inputs.comment == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && steps.check.outputs.markdown != '' }}
+      continue-on-error: true
+      uses: actions/github-script@v9
+      env:
+        RC_MARKDOWN: ${{ steps.check.outputs.markdown }}
+      with:
+        github-token: ${{ inputs.token }}
+        script: |
+          const fs = require('fs');
+          const marker = '<!-- robocad-check -->';
+          const body = fs.readFileSync(process.env.RC_MARKDOWN, 'utf8').slice(0, 65000);
+          const { owner, repo } = context.repo;
+          const issue_number = context.payload.pull_request.number;
+          const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number });
+          const mine = comments.find((c) => c.body && c.body.startsWith(marker));
+          if (mine) {
+            await github.rest.issues.updateComment({ owner, repo, comment_id: mine.id, body });
+          } else {
+            await github.rest.issues.createComment({ owner, repo, issue_number, body });
+          }
+
+    - name: Upload SARIF
+      if: ${{ always() && inputs.upload-sarif == 'true' && steps.check.outputs.sarif != '' }}
+      continue-on-error: true
+      uses: github/codeql-action/upload-sarif@v4
+      with:
+        sarif_file: ${{ steps.check.outputs.sarif }}
+        category: robocad-check
+
+    - name: Pass or fail
+      shell: bash
+      env:
+        RC_CODE: ${{ steps.check.outputs.exit-code }}
+      run: |
+        case "$RC_CODE" in
+          0) echo "robocad-check: no blocking findings." ;;
+          1) echo "::error::robocad-check found rows at or above fail-on. See the job summary."; exit 1 ;;
+          *) echo "::error::robocad-check could not check every file (exit ${RC_CODE:-missing}). See the job summary."; exit 2 ;;
+        esac

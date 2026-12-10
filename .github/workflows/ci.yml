@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test ${{ matrix.os }} py${{ matrix.python }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.10", "3.14"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install with test extras
+        run: python -m pip install --disable-pip-version-check --quiet ".[mjcf,test]"
+      - name: Tests
+        run: python -m pytest -q
+      - name: Build, then smoke-test the wheel in a fresh venv
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check --quiet build twine
+          python -m build --outdir dist .
+          python -m twine check --strict dist/*
+          python -m venv "$RUNNER_TEMP/venv"
+          if [ -x "$RUNNER_TEMP/venv/Scripts/python.exe" ]; then py="$RUNNER_TEMP/venv/Scripts/python.exe"; else py="$RUNNER_TEMP/venv/bin/python"; fi
+          "$py" -m pip install --disable-pip-version-check --quiet "$(ls dist/*.whl)[mjcf]"
+          mkdir -p "$RUNNER_TEMP/cwd" && cd "$RUNNER_TEMP/cwd"
+          "$py" -I "$GITHUB_WORKSPACE/tools/smoke_installed.py" "$GITHUB_WORKSPACE/test-robot" "$RUNNER_TEMP/smoke" --require-mjcf
+
+  action:
+    name: action on test-robot (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Known findings are reported (fail-on never)
+        id: plain
+        uses: ./
+        with:
+          package: .
+          working-directory: test-robot
+          changed-only: "false"
+          fail-on: never
+          upload-sarif: "false"
+      - name: The committed baseline passes them
+        id: baselined
+        uses: ./
+        with:
+          package: .
+          working-directory: test-robot
+          changed-only: "false"
+          baseline: .robocad-baseline.json
+          upload-sarif: "false"
+      - name: Check the outputs
+        shell: bash
+        env:
+          PLAIN_CODE: ${{ steps.plain.outputs.exit-code }}
+          PLAIN_FAILS: ${{ steps.plain.outputs.fails }}
+          BASE_CODE: ${{ steps.baselined.outputs.exit-code }}
+          JUNIT: ${{ steps.baselined.outputs.junit }}
+          SARIF: ${{ steps.plain.outputs.sarif }}
+        run: |
+          set -euo pipefail
+          echo "plain: exit $PLAIN_CODE, $PLAIN_FAILS fail; baseline: exit $BASE_CODE"
+          test "$PLAIN_CODE" = 0 && test "$PLAIN_FAILS" = 1
+          test "$BASE_CODE" = 0
+          python -c "import sys, xml.etree.ElementTree as E; r=E.parse(sys.argv[1]).getroot(); assert r.tag=='testsuites', r.tag" "$JUNIT"
+          python -c "import json, sys; d=json.load(open(sys.argv[1])); u={r['locations'][0]['physicalLocation']['artifactLocation']['uri'] for r in d['runs'][0]['results']}; assert 'test-robot/urdf/caster.urdf' in u, u" "$SARIF"
+          echo "action passed"
