@@ -12,7 +12,7 @@ import inspect
 import sys
 from pathlib import Path
 
-from robocad_check import __version__, baseline, core, datasheet, engine, fixer, isaac_cfg, maker, meshes, report
+from robocad_check import __version__, baseline, core, datasheet, default_pose, engine, fixer, isaac_cfg, maker, meshes, one_change, report
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -182,7 +182,74 @@ def maker_values_main(argv: list[str]) -> int:
     return result["exit_code"]
 
 
-SUBCOMMANDS = {"gen-cfg": gen_cfg_main, "check-cfg": check_cfg_main, "datasheet": datasheet_main, "maker-values": maker_values_main}
+def default_pose_main(argv: list[str]) -> int:
+    """``robocad-check default-pose MODEL CONFIG``: a model's default joint angles against a training config's."""
+    parser = argparse.ArgumentParser(
+        prog="robocad-check default-pose",
+        description=(
+            "Compare a model's default joint angles (MJCF keyframe, else qpos0; a URDF states none) with a training "
+            "config's default angles (legged_gym default_joint_angles, or Isaac Lab init_state joint_pos). "
+            "Per joint: model value, config value, difference. It says where they differ, not which is right."
+        ),
+    )
+    parser.add_argument("model", help="a .urdf or MJCF .xml file")
+    parser.add_argument("config", help="a Python training config (read, never run)")
+    parser.add_argument("--key", default=None, metavar="NAME", help="the MJCF keyframe to use when the file has more than one")
+    parser.add_argument("--line", type=int, default=None, metavar="N", help="the line of the dict to use when the config has more than one")
+    parser.add_argument("--json", dest="json_out", default=None, metavar="PATH", help="write the result as JSON here")
+    parser.add_argument("-q", "--quiet", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        result = default_pose.check(Path(args.model), Path(args.config), key=args.key, line=args.line)
+    except default_pose.UsageError as exc:
+        print(f"robocad-check default-pose: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:  # noqa: BLE001 - an unreadable file is reported, not raised
+        print(f"robocad-check default-pose: cannot read the files: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+    if args.json_out:
+        _write(args.json_out, json.dumps(result, indent=2) + "\n")
+    if not args.quiet:
+        print("\n".join(default_pose.lines(result)))
+    return result["exit_code"]
+
+
+def one_change_main(argv: list[str]) -> int:
+    """``robocad-check one-change A B --out DIR``: one copy of B per pair-compare difference, each with one value from A."""
+    parser = argparse.ArgumentParser(
+        prog="robocad-check one-change",
+        description=(
+            "Compare a URDF and an MJCF as --compare does; for each difference, write a copy of file B with only that "
+            "one value set from file A, plus index.json and index.md listing each copy and its one change. The inputs "
+            "are never written. A difference with no single element to set is listed with the reason."
+        ),
+    )
+    parser.add_argument("a", help="file A: the values come from here")
+    parser.add_argument("b", help="file B: the copies are of this file")
+    parser.add_argument("--out", required=True, metavar="DIR", help="a new or empty folder for the copies and the index")
+    parser.add_argument("--json", dest="json_out", default=None, metavar="PATH", help="also write the index as JSON here")
+    parser.add_argument("-q", "--quiet", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        index = one_change.run(Path(args.a), Path(args.b), Path(args.out))
+    except one_change.UsageError as exc:
+        print(f"robocad-check one-change: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:  # noqa: BLE001 - an unreadable file is reported, not raised
+        print(f"robocad-check one-change: cannot read the files: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+    if args.json_out:
+        _write(args.json_out, json.dumps(index, indent=2, default=list) + "\n")
+    if not args.quiet:
+        print("\n".join(one_change.index_lines(index)[2:]))
+        print(f"Index: {Path(args.out) / 'index.md'}")
+    return index["exit_code"]
+
+
+SUBCOMMANDS = {
+    "gen-cfg": gen_cfg_main, "check-cfg": check_cfg_main, "datasheet": datasheet_main, "maker-values": maker_values_main,
+    "default-pose": default_pose_main, "one-change": one_change_main,
+}
 
 
 def _fixers() -> dict:

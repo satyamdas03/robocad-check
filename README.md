@@ -130,6 +130,24 @@ robocad-check maker-values --groups                         # what the table hol
 
 Compares URDF joint `effort` and `velocity`, or MJCF actuator `forcerange`, with maker-published stall torque, no-load speed or joint maximum. Every table row cites its source URL and the date it was read; tolerance is half the last digit the maker printed. A joint is compared only when one group applies: `--map`, `--group`, or a name in the file that matches exactly one group. A file that names a servo listed at more than one voltage (STS3215 at 7.4 V and 12 V) is refused, with a line saying which groups matched and how to name one. `--table` adds or replaces rows from a CSV or JSON file, or YAML with `pip install 'robocad-check[yaml]'`. Refusals exit 0; a mismatch exits 1. This is a CLI command only; it is not one of the rows in a model report.
 
+## Default pose against a training config
+
+```bash
+robocad-check default-pose robot.xml legged_gym_cfg.py          # MJCF keyframe (or qpos0) vs default_joint_angles
+robocad-check default-pose robot.xml robot_cfg.py --key home    # name the keyframe when the file has several
+robocad-check default-pose robot.urdf robot_cfg.py --line 40    # name the dict when the config has several
+```
+
+The model side is the MJCF keyframe, or `qpos0` (each joint's `ref`) when there is none. A URDF has no field for a default pose, so it is reported as not stated and only the joint names are checked. The config side is a legged_gym `default_joint_angles` dict (exact joint names) or an Isaac Lab `init_state` `joint_pos` dict (regular-expression keys, matched in full); the config is read with `ast`, never run. Per joint the output gives the model value, the config value and the difference. Joints named on one side only are listed by name; a joint matched by more than one key is named and not compared; with several keyframes or dicts the command refuses until one is named. It says where the two differ, not which is right. A difference exits 1; refusals exit 0. CLI only.
+
+## One change at a time
+
+```bash
+robocad-check one-change robot.urdf robot.xml --out one_change/   # copies of robot.xml, each with one value from robot.urdf
+```
+
+Compares the pair as `--compare` does (`urdf_vs_mjcf` and `urdf_vs_mjcf_joints`). For each difference it writes a copy of the second file with only that one value set from the first (mass, centre of mass, inertia tensor in the link frame, joint range, effort, damping or friction), changing the text only at the attributes named, plus `index.json` and `index.md` listing each copy, the element it changed, and what the pair compared again shows: "gone" only when the copy is compared the same way and differs from the original by exactly that one difference, else "still differs" or "not confirmed" with the reason. The inputs are never written, and the output folder must be new or empty. A difference with no single element to set (a value the compare lumped from several links, the whole-robot mass, an MJCF effort stated by more than one limit, gains) is listed with the reason. CLI only.
+
 ## Plug-in points
 
 - More formats: entry-point group `robocad_check.readers`, name = file suffix (e.g. `.usd`), object `reader(path, context) -> {"format": str, "rows": [...]}`.
