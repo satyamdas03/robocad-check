@@ -47,6 +47,8 @@ Then run with `--baseline .robocad-baseline.json`. A finding is one file, check,
 
 `package://pkg/rest` is looked up in the ROS package that owns the URDF (the nearest folder above it with a `package.xml` named `pkg`, or a folder named `pkg`), then in each `--mesh-root`, then the repository root. A mesh counts only if its own path resolves. Only `.stl` and `.obj` meshes are measured for the size-based checks.
 
+A URDF that names a mesh as `$(find pkg)/rest` (xacro's form, left unexpanded) is read as `package://pkg/rest`. When the file is not found and no folder at or above the model is package `pkg`, the mesh is not counted as missing: an info row, `mesh_package_unresolved`, says "can't resolve package path" and names it. In an expanded xacro, `$(find pkg)` for a package at the repository root gives `//rest`; that is read from the root, not refused as a network share.
+
 Model files in a pull request are untrusted, so a mesh or asset path is read only when it stays inside the repository or a `--mesh-root`. `file://`, absolute, drive, network-share and climbing paths fail a `mesh_path_unsafe` row and are not read. For MJCF, every `file` attribute, cube-texture face and compiler folder in the model and its includes is screened before MuJoCo sees the file; MuJoCo is not run on a model that names an outside path or that the screen cannot read.
 
 USD (`.usd`, `.usda`, `.usdc`, `.usdz`) is checked when the `[usd]` extra is installed; without it those files are reported as skipped with the install hint. Every reference and sublayer is resolved before a stage is opened; one that points outside the repository or a `--mesh-root` fails the file (exit 2).

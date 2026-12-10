@@ -10,6 +10,7 @@ import argparse
 import json
 import inspect
 import sys
+import textwrap
 from pathlib import Path
 
 from robocad_check import __version__, baseline, core, datasheet, default_pose, engine, fixer, isaac_cfg, maker, meshes, one_change, report
@@ -18,10 +19,12 @@ from robocad_check import __version__, baseline, core, datasheet, default_pose, 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="robocad-check",
-        description=(
+        description=textwrap.fill(
             "Physics checks for URDF, MJCF and USD robot models (mass, inertia, joints, meshes, tree). "
-            "USD needs the [usd] extra: pip install 'robocad-check[usd]'."
+            "USD needs the [usd] extra: pip install 'robocad-check[usd]'.", 79,
         ),
+        epilog=_subcommand_help(),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("paths", nargs="*", help="files, folders or globs relative to --root (default: the whole root)")
     parser.add_argument("--root", default=".", help="repository root; output paths are relative to it (default: .)")
@@ -250,6 +253,17 @@ SUBCOMMANDS = {
     "gen-cfg": gen_cfg_main, "check-cfg": check_cfg_main, "datasheet": datasheet_main, "maker-values": maker_values_main,
     "default-pose": default_pose_main, "one-change": one_change_main,
 }
+
+
+def _subcommand_help() -> str:
+    """The top-level --help epilog: each subcommand and the first line of its docstring."""
+    width = max(len(name) for name in SUBCOMMANDS)
+    lines = ["subcommands (run 'robocad-check NAME --help' for each):"]
+    for name, run in SUBCOMMANDS.items():
+        summary = (run.__doc__ or "").strip().splitlines()[0] if run.__doc__ else ""
+        summary = summary.split(": ", 1)[1] if summary.startswith("``") and ": " in summary else summary
+        lines.append(f"  {name:<{width}}  {summary}")
+    return "\n".join(lines)
 
 
 def _fixers() -> dict:

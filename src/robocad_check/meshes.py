@@ -27,11 +27,21 @@ its package.
 Expanded xacro: ``$(find pkg)`` writes ``/<package folder>`` relative to the folder the xacro was
 expanded in (``drop_root``), as the website does. With ``drop_root`` given, a reference of that
 form (``/rest`` or ``file:///rest``) is read from ``drop_root/rest`` only: it may not climb, and the
-same containment applies. Without ``drop_root`` such a reference is refused as before.
+same containment applies. Without ``drop_root`` such a reference is refused as before. A package at
+the drop root makes ``$(find pkg)`` write ``/`` (the website's expansion does the same), so its
+meshes read ``//rest``; when the expansion says it placed such a package (``find_packages`` with a
+folder of ``""``), a leading ``//`` is read as ``drop_root/rest`` too. It is still joined below the
+drop root and screened, so no share is ever reached; without such a package ``//`` stays refused.
+
+Unexpanded ``$(find pkg)/rest`` (a URDF that names it as written) is read as ``package://pkg/rest``:
+the same screen, the same places to look. When the file is not found and no folder at or above the
+model is package ``pkg``, the package could not be placed: ``unresolved_packages`` names it, and the
+CLI reports it as info rather than as a missing mesh.
 """
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -59,6 +69,32 @@ class MeshInfo:
     # The frame-shift fixer's gate: tier1_boxes plus the same collision fallback (what com_boxes held
     # before 10 Dec 2026). Kept as it was; the gate is not part of the com_outside fix.
     frame_boxes: dict[str, tuple] = field(default_factory=dict)
+    # Unexpanded $(find pkg) references (as written) whose file was not found and whose package could
+    # not be placed: reference -> package name. Never in ``resolved`` or ``rejected``.
+    unresolved_packages: dict[str, str] = field(default_factory=dict)
+
+
+_FIND = re.compile(r"^\$\(find[ \t]+([^)\s]*)[ \t]*\)(.*)$", re.S)
+
+
+def find_package(reference: str) -> str | None:
+    """The package an unexpanded ``$(find pkg)/rest`` names, or None for any other reference."""
+    match = _FIND.match(reference)
+    return match.group(1) if match else None
+
+
+def as_package_url(reference: str) -> str:
+    """``$(find pkg)/rest`` -> ``package://pkg/rest``; any other reference unchanged. The package name
+    is kept as written, so the package:// screen judges it."""
+    match = _FIND.match(reference)
+    if not match:
+        return reference
+    return f"package://{match.group(1)}/{match.group(2).lstrip('/')}"
+
+
+def _root_find(find_packages: dict[str, str] | None) -> bool:
+    """True when the expansion placed a $(find) package at the drop root (it then writes ``//rest``)."""
+    return bool(find_packages) and any(folder in ("", ".") for folder in find_packages.values())
 
 
 def _package_name(folder: Path) -> str | None:
@@ -117,11 +153,14 @@ def _inside(path: Path, bases: list[Path]) -> bool:
         return False
 
 
-def _drop_parts(reference: str) -> list[str] | None:
+def _drop_parts(reference: str, root_find: bool = False) -> list[str] | None:
     """Parts of a ``/rest`` or ``file:///rest`` reference below the drop root, or None when it is not
-    one (a share, a drive, an empty path)."""
+    one (a share, a drive, an empty path). With ``root_find`` (a $(find) package at the drop root),
+    ``//rest`` is ``/`` + ``/rest`` and reads the same; three or more slashes stay refused."""
     text = reference[len("file://"):] if reference.startswith("file://") else reference
     text = text.replace("\\", "/")
+    if root_find and text.startswith("//") and not text.startswith("///"):
+        text = text[1:]
     if not text.startswith("/") or text.startswith("//"):
         return None
     return _lexical_parts(text[1:])
@@ -131,15 +170,17 @@ def _is_drop_reference(reference: str) -> bool:
     return reference.startswith("file://") or reference.replace("\\", "/").startswith("/")
 
 
-def unsafe_reason(reference: str, model: Path, roots: list[Path], repo_root: Path, drop_root: Path | None = None) -> str | None:
+def unsafe_reason(reference: str, model: Path, roots: list[Path], repo_root: Path, drop_root: Path | None = None,
+                  find_packages: dict[str, str] | None = None) -> str | None:
     """Why a mesh reference must not be read, or None when it may be looked up."""
+    reference = as_package_url(reference)
     if drop_root is not None and _is_drop_reference(reference):
-        parts = _drop_parts(reference)
+        parts = _drop_parts(reference, _root_find(find_packages))
         if parts is None:
             return "path is absolute, a share or a drive"
         if _climbs(parts):
             return "path climbs above the folder the xacro was expanded in"
-        if not candidates(reference, model, roots, repo_root, drop_root):
+        if not candidates(reference, model, roots, repo_root, drop_root, find_packages):
             return "path leads outside the repository"
         return None
     if reference.startswith("file://"):
@@ -162,12 +203,14 @@ def unsafe_reason(reference: str, model: Path, roots: list[Path], repo_root: Pat
     return None
 
 
-def candidates(reference: str, model: Path, roots: list[Path], repo_root: Path, drop_root: Path | None = None) -> list[Path]:
+def candidates(reference: str, model: Path, roots: list[Path], repo_root: Path, drop_root: Path | None = None,
+               find_packages: dict[str, str] | None = None) -> list[Path]:
     """Places to look, in order, keeping only those inside the repository or a mesh root."""
+    reference = as_package_url(reference)
     out: list[Path] = []
     bases = [repo_root, *roots]
     if drop_root is not None and _is_drop_reference(reference):
-        parts = _drop_parts(reference)
+        parts = _drop_parts(reference, _root_find(find_packages))
         if parts is not None and not _climbs(parts):
             out.append(drop_root.joinpath(*parts))
     elif reference.startswith("file://"):
@@ -205,10 +248,21 @@ def candidates(reference: str, model: Path, roots: list[Path], repo_root: Path, 
     return unique
 
 
-def resolve(reference: str, model: Path, roots: list[Path], repo_root: Path, drop_root: Path | None = None) -> Path | None:
-    if unsafe_reason(reference, model, roots, repo_root, drop_root) is not None:
+def resolve(reference: str, model: Path, roots: list[Path], repo_root: Path, drop_root: Path | None = None,
+            find_packages: dict[str, str] | None = None) -> Path | None:
+    if unsafe_reason(reference, model, roots, repo_root, drop_root, find_packages) is not None:
         return None
-    return next((c for c in candidates(reference, model, roots, repo_root, drop_root) if c.is_file()), None)
+    return next((c for c in candidates(reference, model, roots, repo_root, drop_root, find_packages) if c.is_file()), None)
+
+
+def package_unplaced(reference: str, model: Path, repo_root: Path) -> str | None:
+    """The package an unexpanded ``$(find pkg)`` reference names when no folder at or above the model
+    is that package (by package.xml name or folder name), else None. Asked only once the file was not
+    found, so a package found under the root by another route never lands here."""
+    package = find_package(reference)
+    if package is None:
+        return None
+    return package if package_dir(model, package, repo_root) is None else None
 
 
 def _raw_box(path: Path):
@@ -229,7 +283,7 @@ def _raw_box(path: Path):
 
 
 def measure(model: Path, extra_module, roots: list[Path], repo_root: Path, *, text: str | None = None,
-            drop_root: Path | None = None) -> MeshInfo:
+            drop_root: Path | None = None, find_packages: dict[str, str] | None = None) -> MeshInfo:
     """Resolve every visual mesh of a URDF and build the two bounds shapes the checks take.
 
     Tier-1 (as the website): the first ``<visual>`` of a link, if it is a mesh, raw file box with no
@@ -239,7 +293,8 @@ def measure(model: Path, extra_module, roots: list[Path], repo_root: Path, *, te
     every visual is a measured mesh (``com_boxes``).
 
     ``text`` is the URDF to read instead of the file (an expanded xacro; paths still resolve from
-    ``model``'s folder) and ``drop_root`` the folder it was expanded in.
+    ``model``'s folder) and ``drop_root`` the folder it was expanded in; ``find_packages`` is the
+    expansion's package -> drop folder map (``Expanded.packages``).
     """
     info = MeshInfo()
     try:
@@ -266,12 +321,15 @@ def measure(model: Path, extra_module, roots: list[Path], repo_root: Path, *, te
                 continue
             reference = mesh_el.get("filename")
             info.references.append(reference)
-            why = unsafe_reason(reference, model, roots, repo_root, drop_root)
+            why = unsafe_reason(reference, model, roots, repo_root, drop_root, find_packages)
             if why is not None:
                 info.rejected[reference] = why
                 continue
-            found = resolve(reference, model, roots, repo_root, drop_root)
+            found = resolve(reference, model, roots, repo_root, drop_root, find_packages)
             if found is None:
+                package = package_unplaced(reference, model, repo_root)
+                if package is not None:
+                    info.unresolved_packages[reference] = package
                 continue
             info.resolved[reference] = found
             raw = box_of(found)
@@ -297,7 +355,7 @@ def measure(model: Path, extra_module, roots: list[Path], repo_root: Path, *, te
             if measured_visuals == len(visuals):
                 com_placed[name] = (placed[0], placed[1], diagonal)
         else:
-            fallback = _collision_box(link, model, roots, repo_root, drop_root, box_of, extra_module)
+            fallback = _collision_box(link, model, roots, repo_root, drop_root, box_of, extra_module, find_packages)
             if fallback is not None:
                 com_fallback[name] = fallback
     info.com_boxes = {**com_placed, **com_fallback}
@@ -305,7 +363,7 @@ def measure(model: Path, extra_module, roots: list[Path], repo_root: Path, *, te
     return info
 
 
-def _collision_box(link, model, roots, repo_root, drop_root, box_of, extra_module):
+def _collision_box(link, model, roots, repo_root, drop_root, box_of, extra_module, find_packages=None):
     """The box around a link's collision meshes, scaled and placed as its visual meshes are, or None.
 
     Used for com_outside alone, and only where the link's visual meshes gave no box (Collada .dae
@@ -320,9 +378,9 @@ def _collision_box(link, model, roots, repo_root, drop_root, box_of, extra_modul
         if mesh_el is None or not mesh_el.get("filename"):
             continue
         reference = mesh_el.get("filename")
-        if unsafe_reason(reference, model, roots, repo_root, drop_root) is not None:
+        if unsafe_reason(reference, model, roots, repo_root, drop_root, find_packages) is not None:
             continue
-        found = resolve(reference, model, roots, repo_root, drop_root)
+        found = resolve(reference, model, roots, repo_root, drop_root, find_packages)
         raw = box_of(found) if found is not None else None
         if raw is None:
             continue

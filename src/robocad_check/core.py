@@ -230,6 +230,48 @@ def unsafe_row(rejected: dict[str, str]) -> dict:
     }
 
 
+PACKAGE_UNRESOLVED_RULE = {
+    "rule": "a mesh named by $(find pkg) is looked for only when package pkg can be placed (a folder at or above the model holding its package.xml, or named after it) or the file is found under the root",
+    "source": "robocad-check",
+}
+
+
+def package_rows(rows: list[dict], unresolved: dict[str, str]) -> list[dict]:
+    """Take $(find pkg) meshes whose package could not be placed out of ``mesh_missing`` (they were not
+    looked for, so they are neither present nor missing) and name them in an info row."""
+    if not unresolved:
+        return rows
+    out = []
+    for row in rows:
+        if row.get("id") == "mesh_missing" and row.get("status") in ("pass", "fail"):
+            measured = dict(row.get("measured") or {})
+            missing = [m for m in measured.get("missing") or [] if m not in unresolved]
+            measured["missing"] = missing
+            measured["not_looked_for"] = len(unresolved)
+            skipped = f"{len(unresolved)} path(s) name a package not found here, so they were not looked for (see mesh_package_unresolved)."
+            row = {
+                **row,
+                "status": "fail" if missing else "pass",
+                "measured": measured,
+                "explanation": (f"{len(missing)} mesh file(s) referenced but not present; " if missing
+                                else "Every mesh that could be looked for is present; ") + skipped,
+            }
+        out.append(row)
+    items = [{"mesh": ref, "package": pkg} for ref, pkg in unresolved.items()]
+    names = ", ".join(sorted({pkg for pkg in unresolved.values()}))
+    out.append({
+        "id": "mesh_package_unresolved",
+        "status": "info",
+        "measured": {"unresolved": items},
+        "threshold": dict(PACKAGE_UNRESOLVED_RULE),
+        "explanation": (
+            f"can't resolve package path: {len(items)} mesh path(s) use $(find) for a package not found at or above the model "
+            f"({names}), so the meshes were not looked for. Pass --mesh-root with the folder that holds the package to check them."
+        ),
+    })
+    return out
+
+
 MJCF_COMPILER_DIRS = ("meshdir", "texturedir", "assetdir")
 # Every path attribute MuJoCo reads: file= on any element, and the six cube-texture faces. Any
 # other attribute starting with "file" fails closed until it is added here.
@@ -387,6 +429,7 @@ def _check_urdf(path: Path, root: Path, mesh_roots: list[Path], shown: str, comp
             extra_mesh_boxes=info.extra_boxes or None,
             compare_path=compare,
         )
+        rows = package_rows(rows, info.unresolved_packages)
         if info.rejected:
             rows.append(unsafe_row(info.rejected))
     except Exception as exc:
@@ -442,7 +485,8 @@ def _check_xacro(path: Path, root: Path, mesh_roots: list[Path], shown: str, com
         return FileReport(shown, "xacro", "skipped", "Expands to a robot with no <link>: it only defines macros, or another file uses it.")
     v2 = engine.load()
     note = " ".join([XACRO_NOTE, *expanded.notes])
-    info = meshes.measure(path, v2.extra, mesh_roots, root, text=expanded.urdf, drop_root=root.resolve())
+    info = meshes.measure(path, v2.extra, mesh_roots, root, text=expanded.urdf, drop_root=root.resolve(),
+                          find_packages=expanded.packages)
     try:
         rows = v2.checks_expanded(
             path,

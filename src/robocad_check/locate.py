@@ -41,6 +41,7 @@ def targets(row: dict) -> list[Target]:
     table = {
         "mesh_missing": lambda: [Target("mesh", n) for n in _names(m.get("missing"))],
         "mesh_path_unsafe": lambda: [Target("mesh", n) for n in _field(m.get("rejected"), "mesh")],
+        "mesh_package_unresolved": lambda: [Target("mesh", n) for n in _field(m.get("unresolved"), "mesh")],
         "mass_nonpositive": lambda: link(_names(m.get("nonpositive"))),
         "mass_tiny": lambda: link(_names(m.get("under_1g"))),
         "inertia_pd": lambda: link(_names(m.get("not_positive_definite"))),
