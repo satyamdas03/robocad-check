@@ -156,7 +156,7 @@ def maker_values_main(argv: list[str]) -> int:
     parser.add_argument("model", nargs="?", help="a .urdf or MJCF .xml file")
     parser.add_argument("--group", default=None, help="use this table group for every joint (see --groups)")
     parser.add_argument("--map", action="append", default=[], metavar="JOINT=GROUP[:KEY]", help="name the group for one joint (repeatable; wins over --group)")
-    parser.add_argument("--table", default=None, metavar="PATH", help="extra or replacement rows (YAML or CSV, same columns as the built-in table)")
+    parser.add_argument("--table", default=None, metavar="PATH", help="extra or replacement rows (CSV, JSON, or YAML with the [yaml] extra; same columns as the built-in table)")
     parser.add_argument("--groups", action="store_true", help="list the table's groups and exit")
     parser.add_argument("--json", dest="json_out", default=None, metavar="PATH", help="write the findings as JSON here")
     parser.add_argument("-q", "--quiet", action="store_true")

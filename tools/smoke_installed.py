@@ -21,8 +21,9 @@ import xml.etree.ElementTree as ElementTree
 from pathlib import Path
 
 # Top-level modules the package may import besides the standard library: itself, its dependencies
-# (defusedxml, numpy, trimesh) and its extras (mujoco for [mjcf], pxr from usd-core for [usd]).
-ALLOWED_IMPORTS = {"robocad_check", "defusedxml", "numpy", "trimesh", "mujoco", "pxr"}
+# (defusedxml, numpy, trimesh) and its extras (mujoco for [mjcf], pxr from usd-core for [usd],
+# yaml from pyyaml for [yaml]: maker-values --table with a .yaml file).
+ALLOWED_IMPORTS = {"robocad_check", "defusedxml", "numpy", "trimesh", "mujoco", "pxr", "yaml"}
 
 
 def say(text: str) -> None:

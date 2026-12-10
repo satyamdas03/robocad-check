@@ -128,7 +128,7 @@ robocad-check maker-values robot.xml --map shoulder=dynamixel-xm430-w350-t --jso
 robocad-check maker-values --groups                         # what the table holds
 ```
 
-Compares URDF joint `effort` and `velocity`, or MJCF actuator `forcerange`, with maker-published stall torque, no-load speed or joint maximum. Every table row cites its source URL and the date it was read; tolerance is half the last digit the maker printed. A joint is compared only when one group applies: `--map`, `--group`, or a name in the file that matches exactly one group. A file that names a servo listed at more than one voltage (STS3215 at 7.4 V and 12 V) is refused, with a line saying which groups matched and how to name one. Refusals exit 0; a mismatch exits 1. This is a CLI command only; it is not one of the rows in a model report.
+Compares URDF joint `effort` and `velocity`, or MJCF actuator `forcerange`, with maker-published stall torque, no-load speed or joint maximum. Every table row cites its source URL and the date it was read; tolerance is half the last digit the maker printed. A joint is compared only when one group applies: `--map`, `--group`, or a name in the file that matches exactly one group. A file that names a servo listed at more than one voltage (STS3215 at 7.4 V and 12 V) is refused, with a line saying which groups matched and how to name one. `--table` adds or replaces rows from a CSV or JSON file, or YAML with `pip install 'robocad-check[yaml]'`. Refusals exit 0; a mismatch exits 1. This is a CLI command only; it is not one of the rows in a model report.
 
 ## Plug-in points
 

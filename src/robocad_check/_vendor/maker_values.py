@@ -6,7 +6,8 @@ columns as the built-in table) replace a row with the same id or add a new one; 
 
 The robocad-check package ships the table as ``data/maker_values.json`` (written from the YAML by
 ``packages/robocad_check/tools/vendor_sync.py``), so it reads JSON when the YAML is not beside it, and
-PyYAML is imported only to read YAML.
+PyYAML is imported only to read a YAML table (in the package, the ``[yaml]`` extra; without it the
+error names ``pip install pyyaml``).
 """
 from __future__ import annotations
 
@@ -147,8 +148,13 @@ def _read_rows(path: Path) -> list[dict]:
     if path.suffix.lower() == ".json":
         data = json.loads(path.read_text(encoding="utf-8"))
     else:
-        import yaml  # noqa: PLC0415 - only needed for YAML
-
+        try:
+            import yaml  # noqa: PLC0415 - only needed for a YAML table (the robocad-check [yaml] extra)
+        except ImportError as exc:
+            raise TableError(
+                f"{path.name}: reading a YAML table needs PyYAML: pip install pyyaml "
+                "(or pip install 'robocad-check[yaml]'), or give the rows as CSV or JSON"
+            ) from exc
         data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     rows = data.get("rows") if isinstance(data, dict) else None
     if not isinstance(rows, list):

@@ -37,6 +37,7 @@ dependencies = [
 [project.optional-dependencies]
 mjcf = ["mujoco>=3.0"]
 usd = ["usd-core>=24.0"]
+yaml = ["pyyaml>=6"]
 test = ["pytest>=8", "pyyaml>=6"]
 
 [project.urls]
