@@ -63,6 +63,7 @@ def targets(row: dict) -> list[Target]:
         "inertia_placeholder": lambda: link(_names(m.get("zero_mass_tensor")) + _field(m.get("round_placeholder"), "link")),
         "inertia_mirror": lambda: link([n for f in m.get("flagged") or [] if isinstance(f, dict) for n in _names([f.get("left"), f.get("right")])]),
         "inertia_frame": lambda: link(_field(m.get("links"), "link")),
+        "collision_duplicate": lambda: link(_field(m.get("duplicates"), "link")),
     }
     found = table.get(check, lambda: [])()
     unique: list[Target] = []

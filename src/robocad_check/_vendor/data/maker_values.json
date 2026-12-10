@@ -1,0 +1,899 @@
+{
+ "note": "Written by tools/vendor_sync.py from maker_values.yaml; edit the YAML, not this file.",
+ "schema": "robocad.maker_values/1",
+ "rows": [
+  {
+   "id": "feetech-sts3215-7v4-stall",
+   "group": "sts3215-7v4",
+   "quantity": "torque",
+   "basis": "stall",
+   "voltage": 7.4,
+   "value": "19.5",
+   "unit": "kg.cm",
+   "vendor": "Feetech (via Waveshare)",
+   "model": "ST3215-7.4V servo",
+   "source_url": "https://docs.waveshare.com/ST3215_Servo",
+   "source_kind": "reseller",
+   "retrieved": "2026-12-10",
+   "match": [
+    "sts3215"
+   ],
+   "note": "Waveshare table: Stall Torque 19.5kg.cm @ 7.4V (SKU 33014)."
+  },
+  {
+   "id": "feetech-sts3215-7v4-noload",
+   "group": "sts3215-7v4",
+   "quantity": "velocity",
+   "basis": "no_load",
+   "voltage": 7.4,
+   "value": "0.192",
+   "unit": "s/60deg",
+   "vendor": "Feetech (via Waveshare)",
+   "model": "ST3215-7.4V servo",
+   "source_url": "https://docs.waveshare.com/ST3215_Servo",
+   "source_kind": "reseller",
+   "retrieved": "2026-12-10",
+   "match": [
+    "sts3215"
+   ],
+   "note": "Waveshare table: No-load speed 0.192sec/60deg (52RPM) @ 7.4V. Used the seconds figure, which has more digits than 52 RPM."
+  },
+  {
+   "id": "feetech-sts3215-12v-stall",
+   "group": "sts3215-12v",
+   "quantity": "torque",
+   "basis": "stall",
+   "voltage": 12.0,
+   "value": "30",
+   "unit": "kg.cm",
+   "vendor": "Feetech (via Waveshare)",
+   "model": "ST3215 12V servo (30 kg.cm)",
+   "source_url": "https://docs.waveshare.com/ST3215_Servo",
+   "source_kind": "reseller",
+   "retrieved": "2026-12-10",
+   "match": [
+    "sts3215"
+   ],
+   "note": "Waveshare table: Stall Torque 30kg.cm @ 12V (SKU 22414)."
+  },
+  {
+   "id": "feetech-sts3215-12v-noload",
+   "group": "sts3215-12v",
+   "quantity": "velocity",
+   "basis": "no_load",
+   "voltage": 12.0,
+   "value": "0.222",
+   "unit": "s/60deg",
+   "vendor": "Feetech (via Waveshare)",
+   "model": "ST3215 12V servo (30 kg.cm)",
+   "source_url": "https://docs.waveshare.com/ST3215_Servo",
+   "source_kind": "reseller",
+   "retrieved": "2026-12-10",
+   "match": [
+    "sts3215"
+   ],
+   "note": "Waveshare table: No-load speed 0.222sec/60deg (45RPM) @ 12V."
+  },
+  {
+   "id": "dynamixel-xl330-m288-t-stall",
+   "group": "dynamixel-xl330-m288-t",
+   "quantity": "torque",
+   "basis": "stall",
+   "voltage": 5.0,
+   "value": "0.52",
+   "unit": "N.m",
+   "vendor": "ROBOTIS",
+   "model": "Dynamixel XL330-M288-T",
+   "source_url": "https://emanual.robotis.com/docs/en/dxl/x/xl330-m288/",
+   "source_kind": "maker",
+   "retrieved": "2026-12-10",
+   "match": [
+    "xl330"
+   ],
+   "note": "Recommended voltage 5.0 V. Stall Torque 0.52 [N.m] (at 5.0 [V], 1.47 [A])."
+  },
+  {
+   "id": "dynamixel-xl330-m288-t-noload",
+   "group": "dynamixel-xl330-m288-t",
+   "quantity": "velocity",
+   "basis": "no_load",
+   "voltage": 5.0,
+   "value": "103",
+   "unit": "rev/min",
+   "vendor": "ROBOTIS",
+   "model": "Dynamixel XL330-M288-T",
+   "source_url": "https://emanual.robotis.com/docs/en/dxl/x/xl330-m288/",
+   "source_kind": "maker",
+   "retrieved": "2026-12-10",
+   "match": [
+    "xl330"
+   ],
+   "note": "No Load Speed 103 [rev/min] (at 5.0 [V])."
+  },
+  {
+   "id": "dynamixel-xl430-w250-t-stall",
+   "group": "dynamixel-xl430-w250-t",
+   "quantity": "torque",
+   "basis": "stall",
+   "voltage": 11.1,
+   "value": "1.4",
+   "unit": "N.m",
+   "vendor": "ROBOTIS",
+   "model": "Dynamixel XL430-W250-T",
+   "source_url": "https://emanual.robotis.com/docs/en/dxl/x/xl430-w250/",
+   "source_kind": "maker",
+   "retrieved": "2026-12-10",
+   "match": [
+    "xl430"
+   ],
+   "note": "Recommended voltage 11.1 V. Stall Torque 1.4 [N.m] (at 11.1 [V], 1.3 [A])."
+  },
+  {
+   "id": "dynamixel-xl430-w250-t-noload",
+   "group": "dynamixel-xl430-w250-t",
+   "quantity": "velocity",
+   "basis": "no_load",
+   "voltage": 11.1,
+   "value": "57",
+   "unit": "rev/min",
+   "vendor": "ROBOTIS",
+   "model": "Dynamixel XL430-W250-T",
+   "source_url": "https://emanual.robotis.com/docs/en/dxl/x/xl430-w250/",
+   "source_kind": "maker",
+   "retrieved": "2026-12-10",
+   "match": [
+    "xl430"
+   ],
+   "note": "No Load Speed 57 [rev/min] (at 11.1 [V])."
+  },
+  {
+   "id": "dynamixel-xm430-w350-t-stall",
+   "group": "dynamixel-xm430-w350-t",
+   "quantity": "torque",
+   "basis": "stall",
+   "voltage": 12.0,
+   "value": "4.1",
+   "unit": "N.m",
+   "vendor": "ROBOTIS",
+   "model": "Dynamixel XM430-W350-T/R",
+   "source_url": "https://emanual.robotis.com/docs/en/dxl/x/xm430-w350",
+   "source_kind": "maker",
+   "retrieved": "2026-12-10",
+   "match": [
+    "xm430"
+   ],
+   "note": "Recommended voltage 12.0 V. Stall Torque 4.1 [N.m] (at 12.0 [V], 2.3 [A])."
+  },
+  {
+   "id": "dynamixel-xm430-w350-t-noload",
+   "group": "dynamixel-xm430-w350-t",
+   "quantity": "velocity",
+   "basis": "no_load",
+   "voltage": 12.0,
+   "value": "46",
+   "unit": "rev/min",
+   "vendor": "ROBOTIS",
+   "model": "Dynamixel XM430-W350-T/R",
+   "source_url": "https://emanual.robotis.com/docs/en/dxl/x/xm430-w350",
+   "source_kind": "maker",
+   "retrieved": "2026-12-10",
+   "match": [
+    "xm430"
+   ],
+   "note": "No Load Speed 46 [rev/min] (at 12.0 [V])."
+  },
+  {
+   "id": "dynamixel-xm540-w270-t-stall",
+   "group": "dynamixel-xm540-w270-t",
+   "quantity": "torque",
+   "basis": "stall",
+   "voltage": 12.0,
+   "value": "10.6",
+   "unit": "N.m",
+   "vendor": "ROBOTIS",
+   "model": "Dynamixel XM540-W270-T/R",
+   "source_url": "https://emanual.robotis.com/docs/en/dxl/x/xm540-w270/",
+   "source_kind": "maker",
+   "retrieved": "2026-12-10",
+   "match": [
+    "xm540"
+   ],
+   "note": "Recommended voltage 12.0 V. Stall Torque 10.6 [N.m] (at 12.0 [V], 4.4 [A])."
+  },
+  {
+   "id": "dynamixel-xm540-w270-t-noload",
+   "group": "dynamixel-xm540-w270-t",
+   "quantity": "velocity",
+   "basis": "no_load",
+   "voltage": 12.0,
+   "value": "30",
+   "unit": "rev/min",
+   "vendor": "ROBOTIS",
+   "model": "Dynamixel XM540-W270-T/R",
+   "source_url": "https://emanual.robotis.com/docs/en/dxl/x/xm540-w270/",
+   "source_kind": "maker",
+   "retrieved": "2026-12-10",
+   "match": [
+    "xm540"
+   ],
+   "note": "No Load Speed 30 [rev/min] (at 12.0 [V])."
+  },
+  {
+   "id": "ur5e-joint-speed-base",
+   "group": "ur5e-joint-speed",
+   "key": "base",
+   "quantity": "velocity",
+   "basis": "joint_max",
+   "value": "180",
+   "unit": "deg/s",
+   "vendor": "Universal Robots",
+   "model": "UR5e",
+   "source_url": "https://www.universal-robots.com/manuals/latest/en/datasheets/ur5e/",
+   "source_kind": "maker",
+   "retrieved": "2026-12-10",
+   "match": [
+    "ur5e"
+   ]
+  },
+  {
+   "id": "ur5e-joint-speed-shoulder",
+   "group": "ur5e-joint-speed",
+   "key": "shoulder",
+   "quantity": "velocity",
+   "basis": "joint_max",
+   "value": "180",
+   "unit": "deg/s",
+   "vendor": "Universal Robots",
+   "model": "UR5e",
+   "source_url": "https://www.universal-robots.com/manuals/latest/en/datasheets/ur5e/",
+   "source_kind": "maker",
+   "retrieved": "2026-12-10",
+   "match": [
+    "ur5e"
+   ]
+  },
+  {
+   "id": "ur5e-joint-speed-elbow",
+   "group": "ur5e-joint-speed",
+   "key": "elbow",
+   "quantity": "velocity",
+   "basis": "joint_max",
+   "value": "180",
+   "unit": "deg/s",
+   "vendor": "Universal Robots",
+   "model": "UR5e",
+   "source_url": "https://www.universal-robots.com/manuals/latest/en/datasheets/ur5e/",
+   "source_kind": "maker",
+   "retrieved": "2026-12-10",
+   "match": [
+    "ur5e"
+   ]
+  },
+  {
+   "id": "ur5e-joint-speed-wrist1",
+   "group": "ur5e-joint-speed",
+   "key": "wrist1",
+   "quantity": "velocity",
+   "basis": "joint_max",
+   "value": "180",
+   "unit": "deg/s",
+   "vendor": "Universal Robots",
+   "model": "UR5e",
+   "source_url": "https://www.universal-robots.com/manuals/latest/en/datasheets/ur5e/",
+   "source_kind": "maker",
+   "retrieved": "2026-12-10",
+   "match": [
+    "ur5e"
+   ]
+  },
+  {
+   "id": "ur5e-joint-speed-wrist2",
+   "group": "ur5e-joint-speed",
+   "key": "wrist2",
+   "quantity": "velocity",
+   "basis": "joint_max",
+   "value": "180",
+   "unit": "deg/s",
+   "vendor": "Universal Robots",
+   "model": "UR5e",
+   "source_url": "https://www.universal-robots.com/manuals/latest/en/datasheets/ur5e/",
+   "source_kind": "maker",
+   "retrieved": "2026-12-10",
+   "match": [
+    "ur5e"
+   ]
+  },
+  {
+   "id": "ur5e-joint-speed-wrist3",
+   "group": "ur5e-joint-speed",
+   "key": "wrist3",
+   "quantity": "velocity",
+   "basis": "joint_max",
+   "value": "180",
+   "unit": "deg/s",
+   "vendor": "Universal Robots",
+   "model": "UR5e",
+   "source_url": "https://www.universal-robots.com/manuals/latest/en/datasheets/ur5e/",
+   "source_kind": "maker",
+   "retrieved": "2026-12-10",
+   "match": [
+    "ur5e"
+   ]
+  },
+  {
+   "id": "ur10e-joint-speed-base",
+   "group": "ur10e-joint-speed",
+   "key": "base",
+   "quantity": "velocity",
+   "basis": "joint_max",
+   "value": "120",
+   "unit": "deg/s",
+   "vendor": "Universal Robots",
+   "model": "UR10e",
+   "source_url": "https://www.universal-robots.com/manuals/latest/en/datasheets/ur10e/",
+   "source_kind": "maker",
+   "retrieved": "2026-12-10",
+   "match": [
+    "ur10e"
+   ]
+  },
+  {
+   "id": "ur10e-joint-speed-shoulder",
+   "group": "ur10e-joint-speed",
+   "key": "shoulder",
+   "quantity": "velocity",
+   "basis": "joint_max",
+   "value": "120",
+   "unit": "deg/s",
+   "vendor": "Universal Robots",
+   "model": "UR10e",
+   "source_url": "https://www.universal-robots.com/manuals/latest/en/datasheets/ur10e/",
+   "source_kind": "maker",
+   "retrieved": "2026-12-10",
+   "match": [
+    "ur10e"
+   ]
+  },
+  {
+   "id": "ur10e-joint-speed-elbow",
+   "group": "ur10e-joint-speed",
+   "key": "elbow",
+   "quantity": "velocity",
+   "basis": "joint_max",
+   "value": "180",
+   "unit": "deg/s",
+   "vendor": "Universal Robots",
+   "model": "UR10e",
+   "source_url": "https://www.universal-robots.com/manuals/latest/en/datasheets/ur10e/",
+   "source_kind": "maker",
+   "retrieved": "2026-12-10",
+   "match": [
+    "ur10e"
+   ]
+  },
+  {
+   "id": "ur10e-joint-speed-wrist1",
+   "group": "ur10e-joint-speed",
+   "key": "wrist1",
+   "quantity": "velocity",
+   "basis": "joint_max",
+   "value": "180",
+   "unit": "deg/s",
+   "vendor": "Universal Robots",
+   "model": "UR10e",
+   "source_url": "https://www.universal-robots.com/manuals/latest/en/datasheets/ur10e/",
+   "source_kind": "maker",
+   "retrieved": "2026-12-10",
+   "match": [
+    "ur10e"
+   ]
+  },
+  {
+   "id": "ur10e-joint-speed-wrist2",
+   "group": "ur10e-joint-speed",
+   "key": "wrist2",
+   "quantity": "velocity",
+   "basis": "joint_max",
+   "value": "180",
+   "unit": "deg/s",
+   "vendor": "Universal Robots",
+   "model": "UR10e",
+   "source_url": "https://www.universal-robots.com/manuals/latest/en/datasheets/ur10e/",
+   "source_kind": "maker",
+   "retrieved": "2026-12-10",
+   "match": [
+    "ur10e"
+   ]
+  },
+  {
+   "id": "ur10e-joint-speed-wrist3",
+   "group": "ur10e-joint-speed",
+   "key": "wrist3",
+   "quantity": "velocity",
+   "basis": "joint_max",
+   "value": "180",
+   "unit": "deg/s",
+   "vendor": "Universal Robots",
+   "model": "UR10e",
+   "source_url": "https://www.universal-robots.com/manuals/latest/en/datasheets/ur10e/",
+   "source_kind": "maker",
+   "retrieved": "2026-12-10",
+   "match": [
+    "ur10e"
+   ]
+  },
+  {
+   "id": "ur5e-dh-mass-link1",
+   "group": "ur5e-dh-mass",
+   "key": "link1",
+   "quantity": "mass",
+   "basis": "dh_table",
+   "value": "3.761",
+   "unit": "kg",
+   "vendor": "Universal Robots",
+   "model": "UR5e/UR7e (DH table)",
+   "source_url": "https://www.universal-robots.com/articles/ur/application-installation/dh-parameters-for-calculations-of-kinematics-and-dynamics/",
+   "source_kind": "maker",
+   "retrieved": "2026-12-10",
+   "match": [
+    "ur5e"
+   ]
+  },
+  {
+   "id": "ur5e-dh-mass-link2",
+   "group": "ur5e-dh-mass",
+   "key": "link2",
+   "quantity": "mass",
+   "basis": "dh_table",
+   "value": "8.058",
+   "unit": "kg",
+   "vendor": "Universal Robots",
+   "model": "UR5e/UR7e (DH table)",
+   "source_url": "https://www.universal-robots.com/articles/ur/application-installation/dh-parameters-for-calculations-of-kinematics-and-dynamics/",
+   "source_kind": "maker",
+   "retrieved": "2026-12-10",
+   "match": [
+    "ur5e"
+   ]
+  },
+  {
+   "id": "ur5e-dh-mass-link3",
+   "group": "ur5e-dh-mass",
+   "key": "link3",
+   "quantity": "mass",
+   "basis": "dh_table",
+   "value": "2.846",
+   "unit": "kg",
+   "vendor": "Universal Robots",
+   "model": "UR5e/UR7e (DH table)",
+   "source_url": "https://www.universal-robots.com/articles/ur/application-installation/dh-parameters-for-calculations-of-kinematics-and-dynamics/",
+   "source_kind": "maker",
+   "retrieved": "2026-12-10",
+   "match": [
+    "ur5e"
+   ]
+  },
+  {
+   "id": "ur5e-dh-mass-link4",
+   "group": "ur5e-dh-mass",
+   "key": "link4",
+   "quantity": "mass",
+   "basis": "dh_table",
+   "value": "1.37",
+   "unit": "kg",
+   "vendor": "Universal Robots",
+   "model": "UR5e/UR7e (DH table)",
+   "source_url": "https://www.universal-robots.com/articles/ur/application-installation/dh-parameters-for-calculations-of-kinematics-and-dynamics/",
+   "source_kind": "maker",
+   "retrieved": "2026-12-10",
+   "match": [
+    "ur5e"
+   ]
+  },
+  {
+   "id": "ur5e-dh-mass-link5",
+   "group": "ur5e-dh-mass",
+   "key": "link5",
+   "quantity": "mass",
+   "basis": "dh_table",
+   "value": "1.3",
+   "unit": "kg",
+   "vendor": "Universal Robots",
+   "model": "UR5e/UR7e (DH table)",
+   "source_url": "https://www.universal-robots.com/articles/ur/application-installation/dh-parameters-for-calculations-of-kinematics-and-dynamics/",
+   "source_kind": "maker",
+   "retrieved": "2026-12-10",
+   "match": [
+    "ur5e"
+   ]
+  },
+  {
+   "id": "ur5e-dh-mass-link6",
+   "group": "ur5e-dh-mass",
+   "key": "link6",
+   "quantity": "mass",
+   "basis": "dh_table",
+   "value": "0.365",
+   "unit": "kg",
+   "vendor": "Universal Robots",
+   "model": "UR5e/UR7e (DH table)",
+   "source_url": "https://www.universal-robots.com/articles/ur/application-installation/dh-parameters-for-calculations-of-kinematics-and-dynamics/",
+   "source_kind": "maker",
+   "retrieved": "2026-12-10",
+   "match": [
+    "ur5e"
+   ]
+  },
+  {
+   "id": "ur10e-dh-mass-link1",
+   "group": "ur10e-dh-mass",
+   "key": "link1",
+   "quantity": "mass",
+   "basis": "dh_table",
+   "value": "7.369",
+   "unit": "kg",
+   "vendor": "Universal Robots",
+   "model": "UR10e/UR12e (DH table)",
+   "source_url": "https://www.universal-robots.com/articles/ur/application-installation/dh-parameters-for-calculations-of-kinematics-and-dynamics/",
+   "source_kind": "maker",
+   "retrieved": "2026-12-10",
+   "match": [
+    "ur10e"
+   ]
+  },
+  {
+   "id": "ur10e-dh-mass-link2",
+   "group": "ur10e-dh-mass",
+   "key": "link2",
+   "quantity": "mass",
+   "basis": "dh_table",
+   "value": "13.051",
+   "unit": "kg",
+   "vendor": "Universal Robots",
+   "model": "UR10e/UR12e (DH table)",
+   "source_url": "https://www.universal-robots.com/articles/ur/application-installation/dh-parameters-for-calculations-of-kinematics-and-dynamics/",
+   "source_kind": "maker",
+   "retrieved": "2026-12-10",
+   "match": [
+    "ur10e"
+   ]
+  },
+  {
+   "id": "ur10e-dh-mass-link3",
+   "group": "ur10e-dh-mass",
+   "key": "link3",
+   "quantity": "mass",
+   "basis": "dh_table",
+   "value": "3.989",
+   "unit": "kg",
+   "vendor": "Universal Robots",
+   "model": "UR10e/UR12e (DH table)",
+   "source_url": "https://www.universal-robots.com/articles/ur/application-installation/dh-parameters-for-calculations-of-kinematics-and-dynamics/",
+   "source_kind": "maker",
+   "retrieved": "2026-12-10",
+   "match": [
+    "ur10e"
+   ]
+  },
+  {
+   "id": "ur10e-dh-mass-link4",
+   "group": "ur10e-dh-mass",
+   "key": "link4",
+   "quantity": "mass",
+   "basis": "dh_table",
+   "value": "2.1",
+   "unit": "kg",
+   "vendor": "Universal Robots",
+   "model": "UR10e/UR12e (DH table)",
+   "source_url": "https://www.universal-robots.com/articles/ur/application-installation/dh-parameters-for-calculations-of-kinematics-and-dynamics/",
+   "source_kind": "maker",
+   "retrieved": "2026-12-10",
+   "match": [
+    "ur10e"
+   ]
+  },
+  {
+   "id": "ur10e-dh-mass-link5",
+   "group": "ur10e-dh-mass",
+   "key": "link5",
+   "quantity": "mass",
+   "basis": "dh_table",
+   "value": "1.98",
+   "unit": "kg",
+   "vendor": "Universal Robots",
+   "model": "UR10e/UR12e (DH table)",
+   "source_url": "https://www.universal-robots.com/articles/ur/application-installation/dh-parameters-for-calculations-of-kinematics-and-dynamics/",
+   "source_kind": "maker",
+   "retrieved": "2026-12-10",
+   "match": [
+    "ur10e"
+   ]
+  },
+  {
+   "id": "ur10e-dh-mass-link6",
+   "group": "ur10e-dh-mass",
+   "key": "link6",
+   "quantity": "mass",
+   "basis": "dh_table",
+   "value": "0.615",
+   "unit": "kg",
+   "vendor": "Universal Robots",
+   "model": "UR10e/UR12e (DH table)",
+   "source_url": "https://www.universal-robots.com/articles/ur/application-installation/dh-parameters-for-calculations-of-kinematics-and-dynamics/",
+   "source_kind": "maker",
+   "retrieved": "2026-12-10",
+   "match": [
+    "ur10e"
+   ]
+  },
+  {
+   "id": "xarm7-joint-speed",
+   "group": "xarm7-joint-speed",
+   "quantity": "velocity",
+   "basis": "joint_max",
+   "value": "180",
+   "unit": "deg/s",
+   "vendor": "UFACTORY",
+   "model": "xArm7 (series row xArm5/6/7)",
+   "source_url": "https://docs.xarm.ufactory.cc/8.technical_specifications.html",
+   "source_kind": "maker",
+   "retrieved": "2026-12-10",
+   "match": [
+    "xarm7"
+   ],
+   "note": "Series-wide row, not an xArm7-only entry."
+  },
+  {
+   "id": "xarm7-xarmros-joint-limits-joint1",
+   "group": "xarm7-xarmros-joint-limits",
+   "key": "joint1",
+   "quantity": "torque",
+   "basis": "joint_max",
+   "value": "163.2",
+   "unit": "N.m",
+   "vendor": "UFACTORY",
+   "model": "xArm7 (xarm_ros joint_limits.yaml)",
+   "source_url": "https://github.com/xArm-Developer/xarm_ros/commit/cf51617",
+   "source_kind": "maker_repo",
+   "retrieved": "2026-12-10",
+   "match": [
+    "xarm7"
+   ],
+   "note": "xarm_ros joint_limits.yaml max_effort; peak vs continuous not stated by the maker."
+  },
+  {
+   "id": "xarm7-xarmros-joint-limits-joint2",
+   "group": "xarm7-xarmros-joint-limits",
+   "key": "joint2",
+   "quantity": "torque",
+   "basis": "joint_max",
+   "value": "163.2",
+   "unit": "N.m",
+   "vendor": "UFACTORY",
+   "model": "xArm7 (xarm_ros joint_limits.yaml)",
+   "source_url": "https://github.com/xArm-Developer/xarm_ros/commit/cf51617",
+   "source_kind": "maker_repo",
+   "retrieved": "2026-12-10",
+   "match": [
+    "xarm7"
+   ],
+   "note": "xarm_ros joint_limits.yaml max_effort; peak vs continuous not stated by the maker."
+  },
+  {
+   "id": "xarm7-xarmros-joint-limits-joint3",
+   "group": "xarm7-xarmros-joint-limits",
+   "key": "joint3",
+   "quantity": "torque",
+   "basis": "joint_max",
+   "value": "81.6",
+   "unit": "N.m",
+   "vendor": "UFACTORY",
+   "model": "xArm7 (xarm_ros joint_limits.yaml)",
+   "source_url": "https://github.com/xArm-Developer/xarm_ros/commit/cf51617",
+   "source_kind": "maker_repo",
+   "retrieved": "2026-12-10",
+   "match": [
+    "xarm7"
+   ],
+   "note": "xarm_ros joint_limits.yaml max_effort; peak vs continuous not stated by the maker."
+  },
+  {
+   "id": "xarm7-xarmros-joint-limits-joint4",
+   "group": "xarm7-xarmros-joint-limits",
+   "key": "joint4",
+   "quantity": "torque",
+   "basis": "joint_max",
+   "value": "81.6",
+   "unit": "N.m",
+   "vendor": "UFACTORY",
+   "model": "xArm7 (xarm_ros joint_limits.yaml)",
+   "source_url": "https://github.com/xArm-Developer/xarm_ros/commit/cf51617",
+   "source_kind": "maker_repo",
+   "retrieved": "2026-12-10",
+   "match": [
+    "xarm7"
+   ],
+   "note": "xarm_ros joint_limits.yaml max_effort; peak vs continuous not stated by the maker."
+  },
+  {
+   "id": "xarm7-xarmros-joint-limits-joint5",
+   "group": "xarm7-xarmros-joint-limits",
+   "key": "joint5",
+   "quantity": "torque",
+   "basis": "joint_max",
+   "value": "81.6",
+   "unit": "N.m",
+   "vendor": "UFACTORY",
+   "model": "xArm7 (xarm_ros joint_limits.yaml)",
+   "source_url": "https://github.com/xArm-Developer/xarm_ros/commit/cf51617",
+   "source_kind": "maker_repo",
+   "retrieved": "2026-12-10",
+   "match": [
+    "xarm7"
+   ],
+   "note": "xarm_ros joint_limits.yaml max_effort; peak vs continuous not stated by the maker."
+  },
+  {
+   "id": "xarm7-xarmros-joint-limits-joint6",
+   "group": "xarm7-xarmros-joint-limits",
+   "key": "joint6",
+   "quantity": "torque",
+   "basis": "joint_max",
+   "value": "30.6",
+   "unit": "N.m",
+   "vendor": "UFACTORY",
+   "model": "xArm7 (xarm_ros joint_limits.yaml)",
+   "source_url": "https://github.com/xArm-Developer/xarm_ros/commit/cf51617",
+   "source_kind": "maker_repo",
+   "retrieved": "2026-12-10",
+   "match": [
+    "xarm7"
+   ],
+   "note": "xarm_ros joint_limits.yaml max_effort; peak vs continuous not stated by the maker."
+  },
+  {
+   "id": "xarm7-xarmros-joint-limits-joint7",
+   "group": "xarm7-xarmros-joint-limits",
+   "key": "joint7",
+   "quantity": "torque",
+   "basis": "joint_max",
+   "value": "30.6",
+   "unit": "N.m",
+   "vendor": "UFACTORY",
+   "model": "xArm7 (xarm_ros joint_limits.yaml)",
+   "source_url": "https://github.com/xArm-Developer/xarm_ros/commit/cf51617",
+   "source_kind": "maker_repo",
+   "retrieved": "2026-12-10",
+   "match": [
+    "xarm7"
+   ],
+   "note": "xarm_ros joint_limits.yaml max_effort; peak vs continuous not stated by the maker."
+  },
+  {
+   "id": "xarm7-xarmros-joint-limits-1305-joint1",
+   "group": "xarm7-xarmros-joint-limits-1305",
+   "key": "joint1",
+   "quantity": "torque",
+   "basis": "joint_max",
+   "value": "179.4445",
+   "unit": "N.m",
+   "vendor": "UFACTORY",
+   "model": "xArm7 (xarm_ros joint_limits_1305.yaml)",
+   "source_url": "https://github.com/xArm-Developer/xarm_ros/commit/cf51617",
+   "source_kind": "maker_repo",
+   "retrieved": "2026-12-10",
+   "match": [
+    "xarm7"
+   ],
+   "note": "xarm_ros joint_limits_1305.yaml max_effort; peak vs continuous not stated by the maker."
+  },
+  {
+   "id": "xarm7-xarmros-joint-limits-1305-joint2",
+   "group": "xarm7-xarmros-joint-limits-1305",
+   "key": "joint2",
+   "quantity": "torque",
+   "basis": "joint_max",
+   "value": "179.4445",
+   "unit": "N.m",
+   "vendor": "UFACTORY",
+   "model": "xArm7 (xarm_ros joint_limits_1305.yaml)",
+   "source_url": "https://github.com/xArm-Developer/xarm_ros/commit/cf51617",
+   "source_kind": "maker_repo",
+   "retrieved": "2026-12-10",
+   "match": [
+    "xarm7"
+   ],
+   "note": "xarm_ros joint_limits_1305.yaml max_effort; peak vs continuous not stated by the maker."
+  },
+  {
+   "id": "xarm7-xarmros-joint-limits-1305-joint3",
+   "group": "xarm7-xarmros-joint-limits-1305",
+   "key": "joint3",
+   "quantity": "torque",
+   "basis": "joint_max",
+   "value": "92",
+   "unit": "N.m",
+   "vendor": "UFACTORY",
+   "model": "xArm7 (xarm_ros joint_limits_1305.yaml)",
+   "source_url": "https://github.com/xArm-Developer/xarm_ros/commit/cf51617",
+   "source_kind": "maker_repo",
+   "retrieved": "2026-12-10",
+   "match": [
+    "xarm7"
+   ],
+   "note": "xarm_ros joint_limits_1305.yaml max_effort; peak vs continuous not stated by the maker."
+  },
+  {
+   "id": "xarm7-xarmros-joint-limits-1305-joint4",
+   "group": "xarm7-xarmros-joint-limits-1305",
+   "key": "joint4",
+   "quantity": "torque",
+   "basis": "joint_max",
+   "value": "92",
+   "unit": "N.m",
+   "vendor": "UFACTORY",
+   "model": "xArm7 (xarm_ros joint_limits_1305.yaml)",
+   "source_url": "https://github.com/xArm-Developer/xarm_ros/commit/cf51617",
+   "source_kind": "maker_repo",
+   "retrieved": "2026-12-10",
+   "match": [
+    "xarm7"
+   ],
+   "note": "xarm_ros joint_limits_1305.yaml max_effort; peak vs continuous not stated by the maker."
+  },
+  {
+   "id": "xarm7-xarmros-joint-limits-1305-joint5",
+   "group": "xarm7-xarmros-joint-limits-1305",
+   "key": "joint5",
+   "quantity": "torque",
+   "basis": "joint_max",
+   "value": "81.558",
+   "unit": "N.m",
+   "vendor": "UFACTORY",
+   "model": "xArm7 (xarm_ros joint_limits_1305.yaml)",
+   "source_url": "https://github.com/xArm-Developer/xarm_ros/commit/cf51617",
+   "source_kind": "maker_repo",
+   "retrieved": "2026-12-10",
+   "match": [
+    "xarm7"
+   ],
+   "note": "xarm_ros joint_limits_1305.yaml max_effort; peak vs continuous not stated by the maker."
+  },
+  {
+   "id": "xarm7-xarmros-joint-limits-1305-joint6",
+   "group": "xarm7-xarmros-joint-limits-1305",
+   "key": "joint6",
+   "quantity": "torque",
+   "basis": "joint_max",
+   "value": "30.6",
+   "unit": "N.m",
+   "vendor": "UFACTORY",
+   "model": "xArm7 (xarm_ros joint_limits_1305.yaml)",
+   "source_url": "https://github.com/xArm-Developer/xarm_ros/commit/cf51617",
+   "source_kind": "maker_repo",
+   "retrieved": "2026-12-10",
+   "match": [
+    "xarm7"
+   ],
+   "note": "xarm_ros joint_limits_1305.yaml max_effort; peak vs continuous not stated by the maker."
+  },
+  {
+   "id": "xarm7-xarmros-joint-limits-1305-joint7",
+   "group": "xarm7-xarmros-joint-limits-1305",
+   "key": "joint7",
+   "quantity": "torque",
+   "basis": "joint_max",
+   "value": "30.6",
+   "unit": "N.m",
+   "vendor": "UFACTORY",
+   "model": "xArm7 (xarm_ros joint_limits_1305.yaml)",
+   "source_url": "https://github.com/xArm-Developer/xarm_ros/commit/cf51617",
+   "source_kind": "maker_repo",
+   "retrieved": "2026-12-10",
+   "match": [
+    "xarm7"
+   ],
+   "note": "xarm_ros joint_limits_1305.yaml max_effort; peak vs continuous not stated by the maker."
+  }
+ ]
+}

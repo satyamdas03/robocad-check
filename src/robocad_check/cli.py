@@ -12,7 +12,7 @@ import inspect
 import sys
 from pathlib import Path
 
-from robocad_check import __version__, baseline, core, datasheet, engine, fixer, isaac_cfg, meshes, report
+from robocad_check import __version__, baseline, core, datasheet, engine, fixer, isaac_cfg, maker, meshes, report
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -143,7 +143,46 @@ def datasheet_main(argv: list[str]) -> int:
     return result["exit_code"]
 
 
-SUBCOMMANDS = {"gen-cfg": gen_cfg_main, "check-cfg": check_cfg_main, "datasheet": datasheet_main}
+def maker_values_main(argv: list[str]) -> int:
+    """``robocad-check maker-values MODEL``: joint and actuator limits against RoboCAD's sourced maker table."""
+    parser = argparse.ArgumentParser(
+        prog="robocad-check maker-values",
+        description=(
+            "Compare a URDF's joint effort and velocity, or an MJCF's actuator forcerange, with maker-published "
+            "servo and arm values (each with its source URL). A joint is compared only when one group applies; "
+            "otherwise it is refused, and the summary says why."
+        ),
+    )
+    parser.add_argument("model", nargs="?", help="a .urdf or MJCF .xml file")
+    parser.add_argument("--group", default=None, help="use this table group for every joint (see --groups)")
+    parser.add_argument("--map", action="append", default=[], metavar="JOINT=GROUP[:KEY]", help="name the group for one joint (repeatable; wins over --group)")
+    parser.add_argument("--table", default=None, metavar="PATH", help="extra or replacement rows (YAML or CSV, same columns as the built-in table)")
+    parser.add_argument("--groups", action="store_true", help="list the table's groups and exit")
+    parser.add_argument("--json", dest="json_out", default=None, metavar="PATH", help="write the findings as JSON here")
+    parser.add_argument("-q", "--quiet", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        table = maker.load_table(args.table)
+        if args.groups:
+            print("\n".join(maker.group_lines(table)))
+            return 0
+        if not args.model:
+            raise maker.UsageError("name a .urdf or MJCF .xml file, or pass --groups")
+        result = maker.check(Path(args.model), table, maker.parse_map(args.map, table), args.group)
+    except maker.UsageError as exc:
+        print(f"robocad-check maker-values: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:  # noqa: BLE001 - an unreadable file or table is reported, not raised
+        print(f"robocad-check maker-values: cannot check {args.model or args.table!r}: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+    if args.json_out:
+        _write(args.json_out, json.dumps(result, indent=2, default=str) + "\n")
+    if not args.quiet:
+        print("\n".join(maker.lines(result)))
+    return result["exit_code"]
+
+
+SUBCOMMANDS = {"gen-cfg": gen_cfg_main, "check-cfg": check_cfg_main, "datasheet": datasheet_main, "maker-values": maker_values_main}
 
 
 def _fixers() -> dict:

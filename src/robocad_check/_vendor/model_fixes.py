@@ -869,6 +869,9 @@ def _fix_sentence(row: dict, fmt_name: str, patched: set[str], *, density: float
     if rid == "inertia_frame":
         return (f"Write the inertia of {names([item['link'] for item in m.get('links', [])])} about the centre of mass: the stated tensor only fits about the link origin. "
                 "The row lists the tensor with the parallel-axis term removed; check it against the CAD.")
+    if rid == "collision_duplicate":
+        return (f"Delete the repeated collision shape in {names([item['link'] for item in m.get('duplicates', [])])}: keep one copy, "
+                "since every copy makes its own contacts.")
     return None
 
 

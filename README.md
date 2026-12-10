@@ -119,6 +119,17 @@ robocad-check datasheet robot.urdf specs/robots/franka_panda.json --json datashe
 
 A spec file (`schema: robocad-datasheet/1`) holds each value with a `source` (`url`, `retrieved` date, `quote` of fewer than 15 words). A value with no source is refused. A `null` value is reported as "needs source" and never passes. Checks: total mass against the URDF link sum (2%), per-joint effort and velocity against the URDF limits (1%), and reach from sampled forward kinematics (10%).
 
+## Built-in maker values
+
+```bash
+robocad-check maker-values robot.urdf                       # refuses unless exactly one servo or arm group applies
+robocad-check maker-values robot.urdf --group sts3215-12v   # name the servo (and so its voltage)
+robocad-check maker-values robot.xml --map shoulder=dynamixel-xm430-w350-t --json maker.json
+robocad-check maker-values --groups                         # what the table holds
+```
+
+Compares URDF joint `effort` and `velocity`, or MJCF actuator `forcerange`, with maker-published stall torque, no-load speed or joint maximum. Every table row cites its source URL and the date it was read; tolerance is half the last digit the maker printed. A joint is compared only when one group applies: `--map`, `--group`, or a name in the file that matches exactly one group. A file that names a servo listed at more than one voltage (STS3215 at 7.4 V and 12 V) is refused, with a line saying which groups matched and how to name one. Refusals exit 0; a mismatch exits 1. This is a CLI command only; it is not one of the rows in a model report.
+
 ## Plug-in points
 
 - More formats: entry-point group `robocad_check.readers`, name = file suffix (e.g. `.usd`), object `reader(path, context) -> {"format": str, "rows": [...]}`.

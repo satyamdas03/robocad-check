@@ -23,7 +23,11 @@ keep importing it directly. This layer is what the CLI and the website use:
    A corrected row keeps the frozen verdict in ``measured.tier1_status`` and says why it changed;
 3. append the five extra rows (``model_checks_extra``);
 4. append the shipped checker-gap rows (``model_checks_gaps.ORDER``: zero ranges, placeholder
-   inertia; the mirror and frame rows are off after the precision run).
+   inertia; the mirror and frame rows are off after the precision run);
+5. append ``collision_duplicate`` (``model_checks_collision``): a link or body that carries the same
+   collision shape twice (mujoco_menagerie#379);
+6. append ``sim_notes`` (``model_checks_sim``): constructs a named simulator version mishandles,
+   ``info`` when one is present.
 
 URDF rows pass through unchanged. The website mirrors this in ``RoboCAD-web/src/checks/v2.ts``.
 
@@ -45,14 +49,16 @@ import tempfile
 from pathlib import Path
 
 from robocad_check._vendor import model_checks as tier1
+from robocad_check._vendor import model_checks_collision as collision
 from robocad_check._vendor import model_checks_extra as extra
 from robocad_check._vendor import model_checks_gaps as gaps
 from robocad_check._vendor import model_checks_joints as joints
+from robocad_check._vendor import model_checks_sim as sim
 
 ORDER = [
     "parse", "mesh_missing", "mass_nonpositive", "mass_tiny", "inertia_pd", "inertia_triangle",
     "inertia_units", "inertia_zeroish", "com_outside", "mesh_scale", "axis_invalid", "limits",
-    "effort_velocity", "tree", "total_mass", *extra.ORDER, *gaps.ORDER,
+    "effort_velocity", "tree", "total_mass", *extra.ORDER, *gaps.ORDER, collision.COLLISION_ID, sim.SIM_ID,
 ]
 
 BARE_NOTE = "MJCF reading: a body with zero mass and a zero tensor states no inertial."
@@ -122,12 +128,44 @@ def correct_tree(row: dict, model: tier1.RobotModel, structure: dict) -> dict:
     return {"id": "tree", "status": "fail" if bad else "pass", "measured": measured, "threshold": row["threshold"], "explanation": explanation}
 
 
-def correct_mass_nonpositive(row: dict, model: tier1.RobotModel, structure: dict) -> dict:
-    """Re-run the frozen ``mass_nonpositive`` with each welded body joined to its parent by a fixed
-    joint (what MuJoCo does with it). Unchanged rows come back as they were."""
+# The frozen ``mass_nonpositive`` says every massless link it fails "can move", but a link welded to its
+# parent by a fixed joint that names a mesh also fails (a real part with no mass, kept a fail on purpose).
+# The live-site gate (10 Dec 2026) found the wording on H1's logo_link. The verdict does not change; the
+# explanation names the welded links. ``RoboCAD-web/src/checks/v2.ts`` (``wordMassNonpositive``) mirrors it.
+WELDED_MESH = "welded but with a mesh, so a real part with no mass"
+
+
+def word_mass_nonpositive(row: dict, model: tier1.RobotModel) -> dict:
+    """``mass_nonpositive`` with the welded links that fail named apart from the ones that can move.
+    ``model`` carries every weld as a fixed joint. Idempotent; other rows come back as they were."""
+    bad = row.get("measured", {}).get("nonpositive") or []
+    if row.get("id") != "mass_nonpositive" or row.get("status") != "fail" or not bad:
+        return row
+    welded = []
+    for name in bad:
+        attaching = [joint for joint in model.joints if joint.child == name]
+        if len(attaching) == 1 and attaching[0].kind == "fixed":
+            welded.append(name)
+    if not welded:
+        return row
+    moving = len(bad) - len(welded)
+    parts = ([f"{moving} that can move"] if moving else []) + [f"{len(welded)} {WELDED_MESH} ({', '.join(welded)})"]
+    measured = {**row["measured"], "welded_with_mesh": welded}
+    return {**row, "measured": measured, "explanation": f"{len(bad)} link(s) with mass <= 0: " + "; ".join(parts) + "."}
+
+
+def joined_model(model: tier1.RobotModel, structure: dict) -> tier1.RobotModel:
+    """The MJCF model with each welded body joined to its parent by a fixed joint (what MuJoCo does)."""
     joined = copy.deepcopy(model)
     for name in structure["welded"]:
         joined.joints.append(tier1.ModelJoint(name=f"weld:{name}", kind="fixed", parent=structure["parents"][name], child=name))
+    return joined
+
+
+def correct_mass_nonpositive(row: dict, model: tier1.RobotModel, structure: dict) -> dict:
+    """Re-run the frozen ``mass_nonpositive`` with each welded body joined to its parent by a fixed
+    joint (what MuJoCo does with it). Unchanged rows come back as they were."""
+    joined = joined_model(model, structure)
     result = tier1.check_mass_nonpositive(joined)
     if result.status == row["status"] and result.measured == row["measured"]:
         return row
@@ -205,6 +243,7 @@ def correct_rows(rows: list[dict], path: str | Path) -> list[dict]:
         if model.parse_error:
             return rows
         frames = welded_frames(model, urdf_welded(model))
+        rows = [word_mass_nonpositive(row, model) for row in rows]
         if not frames:
             return rows
         return [correct_inertia_row(row, model, frames) if row["id"] in INERTIA_ROWS else row for row in rows]
@@ -220,7 +259,7 @@ def correct_rows(rows: list[dict], path: str | Path) -> list[dict]:
         if row["id"] == "tree":
             row = correct_tree(row, model, structure)
         elif row["id"] == "mass_nonpositive":
-            row = correct_mass_nonpositive(row, model, structure)
+            row = word_mass_nonpositive(correct_mass_nonpositive(row, model, structure), joined_model(model, structure))
         elif row["id"] in INERTIA_ROWS:
             row = correct_inertia_row(row, model, frames)
         out.append(row)
@@ -368,7 +407,8 @@ def stated_rows(path: str | Path) -> tuple[dict[str, dict], list[dict], list[dic
         elif rid in STATED_ALL:
             rows[rid] = correct_joint_rows([every[rid]], path)[0]
         elif rid == "mass_nonpositive":
-            rows[rid] = gaps.not_checked_note(correct_mass_nonpositive(some[rid], trimmed, structure), not_checked, examined=left)
+            mass = word_mass_nonpositive(correct_mass_nonpositive(some[rid], trimmed, structure), joined_model(trimmed, structure))
+            rows[rid] = gaps.not_checked_note(mass, not_checked, examined=left)
         elif rid in INERTIA_ROWS:
             rows[rid] = gaps.not_checked_note(correct_inertia_row(some[rid], trimmed, frames), not_checked, examined=left)
         else:
@@ -436,7 +476,7 @@ def checks(
     elif gaps.mjcf_missing_meshes(path):
         extra_rows = [gaps.with_nomesh_note(row) for row in extra_rows]
         gap_rows = [gaps.with_nomesh_note(row) for row in gap_rows]
-    return correct_joint_rows(correct_rows(rows, path), path) + extra_rows + gap_rows
+    return correct_joint_rows(correct_rows(rows, path), path) + extra_rows + gap_rows + [collision.check_collision_duplicate(path), sim.check_sim_notes(path)]
 
 
 def is_xacro(path: str | Path) -> bool:

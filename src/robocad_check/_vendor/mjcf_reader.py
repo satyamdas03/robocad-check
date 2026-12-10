@@ -182,6 +182,8 @@ class MjGeom:
     quat: tuple[float, float, float, float]
     mesh: str | None = None
     has_mass: bool = True
+    contype: int = 1  # MuJoCo collides two geoms when (contype1 & conaffinity2) | (contype2 & conaffinity1)
+    conaffinity: int = 1
 
 
 @dataclass
@@ -596,7 +598,8 @@ def _geom(attrs: dict[str, str], orientation) -> MjGeom:
             size[2] = length / 2.0
     # MuJoCo gives a geom mass from ``mass``, else from ``density`` (default 1000) x volume
     has_mass = _num(attrs.get("mass"), 1.0) != 0.0 if attrs.get("mass") is not None else _num(attrs.get("density"), 1000.0) != 0.0
-    return MjGeom(type=kind, size=tuple(size[:3]), pos=pos, quat=quat, mesh=attrs.get("mesh"), has_mass=has_mass)
+    return MjGeom(type=kind, size=tuple(size[:3]), pos=pos, quat=quat, mesh=attrs.get("mesh"), has_mass=has_mass,
+                  contype=int(_num(attrs.get("contype"), 1.0)), conaffinity=int(_num(attrs.get("conaffinity"), 1.0)))
 
 
 def geom_half_extents(geom: MjGeom) -> tuple[float, float, float] | None:
