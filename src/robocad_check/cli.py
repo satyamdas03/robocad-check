@@ -20,7 +20,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="robocad-check",
         description=(
             "Physics checks for URDF, MJCF and USD robot models (mass, inertia, joints, meshes, tree). "
-            "USD needs the usd-core package (the [usd] extra): pip install usd-core."
+            "USD needs the [usd] extra: pip install 'robocad-check[usd]'."
         ),
     )
     parser.add_argument("paths", nargs="*", help="files, folders or globs relative to --root (default: the whole root)")

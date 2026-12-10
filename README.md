@@ -2,16 +2,16 @@
 
 Physics checks for robot model files, as a command for CI. It reads URDF, MJCF, xacro and USD and reports what a simulator would get wrong: link mass and inertia, joint axes and limits, effort and velocity, meshes, and the kinematic tree. These are the same checks the RoboCAD browser checker runs.
 
-Not on PyPI yet. Install from this repository (needs git):
-
 ```bash
-pip install git+https://github.com/satyamdas03/robocad-check@main
-# with MuJoCo for MJCF files ([usd] adds usd-core for USD):
-pip install "robocad-check[mjcf] @ git+https://github.com/satyamdas03/robocad-check@main"
+pip install "robocad-check[mjcf]"   # [mjcf] adds MuJoCo for MJCF files; [usd] adds usd-core for USD
 robocad-check robots/ --sarif results.sarif --junit junit.xml --markdown summary.md --json report.json
 ```
 
-Use a tag instead of `@main` (for example `@v1`) to pin a version.
+To run the code on `main` before it is released, install from this repository instead (needs git):
+
+```bash
+pip install "robocad-check[mjcf] @ git+https://github.com/satyamdas03/robocad-check@main"
+```
 
 Every fail and warn row points at the `<link>`, `<joint>` or `<body>` it is about, with its line number. A check that could not run says so; it is never counted as a pass.
 
@@ -80,7 +80,7 @@ A fuller example is in `examples/robot-ci.yml`.
 
 | Input | Default | What it does |
 |---|---|---|
-| `version` | | Leave empty to install from the Action's own checkout (the ref in `uses:`). Set a release number to install that release from PyPI once it is published there. |
+| `version` | | Leave empty to install from the Action's own checkout (the ref in `uses:`). Set a release number such as `0.1.0` to install that release from PyPI instead. |
 | `working-directory` | `.` | Folder to run in. `paths`, `mesh-roots`, `exclude` and `baseline` are relative to it. SARIF paths stay relative to the repository. |
 | `paths` | `.` | Files, folders or globs to check (space or newline separated). |
 | `changed-only` | `true` | Pass or fail and the summary cover only models changed in this push or pull request, or whose meshes changed. A new branch, or a base git cannot diff, covers every model. SARIF always covers every matched model, because code scanning closes alerts missing from an upload. |

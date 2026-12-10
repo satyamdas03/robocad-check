@@ -7,7 +7,7 @@ branding:
 
 inputs:
   version:
-    description: "Leave empty to install robocad-check from this Action's own checkout, the code at the ref in uses: (a tag, branch or SHA). Set a release number such as 0.1.0 to install that release from PyPI instead, once it is published there."
+    description: "Leave empty to install robocad-check from this Action's own checkout, the code at the ref in uses: (a tag, branch or SHA). Set a release number such as 0.1.0 to install that release from PyPI instead."
     required: false
     default: ""
   working-directory:

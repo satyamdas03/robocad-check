@@ -118,7 +118,7 @@ def test_usd_without_pxr_is_skipped_with_the_install_hint(tmp_path, monkeypatch)
     (repo / "arm.usda").write_text("#usda 1.0\n", encoding="utf-8")
     report = core.check_file(repo / "arm.usda", repo, [])
     assert report.status == "skipped"
-    assert "pip install usd-core" in report.note  # the real package: robocad-check is not on PyPI yet
+    assert "robocad-check[usd]" in report.note
 
 
 def test_usd_extra_is_declared_in_pyproject():
