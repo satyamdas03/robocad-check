@@ -2,10 +2,16 @@
 
 Physics checks for robot model files, as a command for CI. It reads URDF, MJCF, xacro and USD and reports what a simulator would get wrong: link mass and inertia, joint axes and limits, effort and velocity, meshes, and the kinematic tree. These are the same checks the RoboCAD browser checker runs.
 
+Not on PyPI yet. Install from this repository (needs git):
+
 ```bash
-pip install "robocad-check[mjcf]"        # [mjcf] adds MuJoCo for MJCF files; [usd] adds usd-core for USD
+pip install git+https://github.com/satyamdas03/robocad-check@main
+# with MuJoCo for MJCF files ([usd] adds usd-core for USD):
+pip install "robocad-check[mjcf] @ git+https://github.com/satyamdas03/robocad-check@main"
 robocad-check robots/ --sarif results.sarif --junit junit.xml --markdown summary.md --json report.json
 ```
+
+Use a tag instead of `@main` (for example `@v1`) to pin a version.
 
 Every fail and warn row points at the `<link>`, `<joint>` or `<body>` it is about, with its line number. A check that could not run says so; it is never counted as a pass.
 
@@ -47,7 +53,7 @@ USD (`.usd`, `.usda`, `.usdc`, `.usdz`) is checked when the `[usd]` extra is ins
 
 ## GitHub Action
 
-This repository is also a GitHub Action. It installs robocad-check from PyPI at a pinned version and runs it on the models a push or pull request touches: pass or fail on the job, a summary in the job summary, SARIF so findings show as code-scanning alerts on the right line, JUnit XML, and optionally one pull request comment that updates in place.
+This repository is also a GitHub Action. It installs robocad-check from its own checkout, so the tag or commit in `uses:` is the code that runs, and runs it on the models a push or pull request touches: pass or fail on the job, a summary in the job summary, SARIF so findings show as code-scanning alerts on the right line, JUnit XML, and optionally one pull request comment that updates in place.
 
 ```yaml
 # .github/workflows/robot-ci.yml
@@ -74,7 +80,7 @@ A fuller example is in `examples/robot-ci.yml`.
 
 | Input | Default | What it does |
 |---|---|---|
-| `version` | `0.1.0` | robocad-check version installed from PyPI. |
+| `version` | | Leave empty to install from the Action's own checkout (the ref in `uses:`). Set a release number to install that release from PyPI once it is published there. |
 | `working-directory` | `.` | Folder to run in. `paths`, `mesh-roots`, `exclude` and `baseline` are relative to it. SARIF paths stay relative to the repository. |
 | `paths` | `.` | Files, folders or globs to check (space or newline separated). |
 | `changed-only` | `true` | Pass or fail and the summary cover only models changed in this push or pull request, or whose meshes changed. A new branch, or a base git cannot diff, covers every model. SARIF always covers every matched model, because code scanning closes alerts missing from an upload. |
@@ -86,7 +92,7 @@ A fuller example is in `examples/robot-ci.yml`.
 | `comment` | `false` | Post or update one pull request comment. Skipped on fork pull requests, whose token cannot write. |
 | `upload-sarif` | `true` | Upload SARIF to code scanning. Private repositories need GitHub Advanced Security; the step may fail without failing the job. |
 | `python-version` | `3.12` | Python for the checks (3.10 or newer). |
-| `package` | | Install this instead of the PyPI release (a wheel path, URL or folder). For testing a build. |
+| `package` | | Install this instead (a wheel path, URL or folder). For testing a build. |
 
 Outputs: `exit-code` (0 clean, 1 findings, 2 a file or the baseline could not be read), `verdict`, `fails`, `warns`, and the paths `json`, `sarif`, `junit`, `markdown`.
 

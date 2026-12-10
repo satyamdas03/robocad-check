@@ -20,7 +20,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="robocad-check",
         description=(
             "Physics checks for URDF, MJCF and USD robot models (mass, inertia, joints, meshes, tree). "
-            "USD needs the [usd] extra: pip install 'robocad-check[usd]'."
+            "USD needs the usd-core package (the [usd] extra): pip install usd-core."
         ),
     )
     parser.add_argument("paths", nargs="*", help="files, folders or globs relative to --root (default: the whole root)")
@@ -180,7 +180,7 @@ def _run_fixers(fixers: dict, files: list, root: Path, mesh_roots: list[Path], f
         if item.format == "urdf":
             measured = meshes.measure(path, engine.extra_module(), mesh_roots, root)
             boxes = measured.extra_boxes or None
-            frame_boxes = measured.com_boxes or None  # the boxes the CoM rows (inertia_frame) use
+            frame_boxes = measured.frame_boxes or None  # the frame-shift gate's boxes (first visual, raw)
         out_dir = fix_dir.joinpath(*Path(item.path).parent.parts)
         for name, run_fix in fixers.items():
             try:

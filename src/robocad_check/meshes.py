@@ -49,9 +49,16 @@ class MeshInfo:
     extra_diagonals: dict[str, float] = field(default_factory=dict)
     extra_boxes: dict[str, tuple] = field(default_factory=dict)
     rejected: dict[str, str] = field(default_factory=dict)  # reference -> why it was not read
-    # com_outside only: tier1_boxes, plus for each link with no visual box its collision meshes' box
-    # (scaled and placed by the collision <origin>). Sizing never reads this; see _collision_box.
+    # com_outside only: the box around all of a link's visual meshes, each scaled and placed by its
+    # <origin> (the link frame the CoM is stated in), for a link whose every <visual> is a measured
+    # mesh; plus for each link with no visual box its collision meshes' box (scaled and placed by the
+    # collision <origin>). Sizing never reads this; see _collision_box. Until 10 Dec 2026 this held the
+    # first visual's raw file box, which put the box in the wrong place on every CAD-exported URDF
+    # whose visuals carry an origin (SO-101: com_outside on 5 links whose CoMs are inside their parts).
     com_boxes: dict[str, tuple] = field(default_factory=dict)
+    # The frame-shift fixer's gate: tier1_boxes plus the same collision fallback (what com_boxes held
+    # before 10 Dec 2026). Kept as it was; the gate is not part of the com_outside fix.
+    frame_boxes: dict[str, tuple] = field(default_factory=dict)
 
 
 def _package_name(folder: Path) -> str | None:
@@ -226,8 +233,10 @@ def measure(model: Path, extra_module, roots: list[Path], repo_root: Path, *, te
     """Resolve every visual mesh of a URDF and build the two bounds shapes the checks take.
 
     Tier-1 (as the website): the first ``<visual>`` of a link, if it is a mesh, raw file box with no
-    scale or placement. Extra rows: the box around all visual meshes, scaled and placed, exactly as
-    ``model_checks_extra.mesh_bounds`` builds it.
+    scale or placement (diagonals for the frozen sizing rows; ``frame_boxes`` for the fixer gate).
+    Extra rows: the box around all visual meshes, scaled and placed, exactly as
+    ``model_checks_extra.mesh_bounds`` builds it. com_outside: that placed box, only for a link whose
+    every visual is a measured mesh (``com_boxes``).
 
     ``text`` is the URDF to read instead of the file (an expanded xacro; paths still resolve from
     ``model``'s folder) and ``drop_root`` the folder it was expanded in.
@@ -245,10 +254,13 @@ def measure(model: Path, extra_module, roots: list[Path], repo_root: Path, *, te
         return cache[path]
 
     com_fallback: dict[str, tuple] = {}
+    com_placed: dict[str, tuple] = {}
     for link in tree.findall("link"):
         name = link.get("name") or ""
         placed = None
-        for index, visual in enumerate(link.findall("visual")):
+        visuals = link.findall("visual")
+        measured_visuals = 0  # visuals that are a mesh whose box was read
+        for index, visual in enumerate(visuals):
             mesh_el = visual.find("geometry/mesh")
             if mesh_el is None or not mesh_el.get("filename"):
                 continue
@@ -277,15 +289,19 @@ def measure(model: Path, extra_module, roots: list[Path], repo_root: Path, *, te
             local_high = tuple(max(a[i], b[i]) for i in range(3))
             xyz, rpy = extra_module._origin(visual)
             placed = extra_module._union(placed, extra_module.place_box(local_low, local_high, xyz, rpy))
+            measured_visuals += 1
         if placed is not None:
             diagonal = extra_module._diagonal(placed)
             info.extra_diagonals[name] = diagonal
             info.extra_boxes[name] = (placed[0], placed[1], diagonal)
+            if measured_visuals == len(visuals):
+                com_placed[name] = (placed[0], placed[1], diagonal)
         else:
             fallback = _collision_box(link, model, roots, repo_root, drop_root, box_of, extra_module)
             if fallback is not None:
                 com_fallback[name] = fallback
-    info.com_boxes = {**info.tier1_boxes, **com_fallback}
+    info.com_boxes = {**com_placed, **com_fallback}
+    info.frame_boxes = {**info.tier1_boxes, **com_fallback}
     return info
 
 

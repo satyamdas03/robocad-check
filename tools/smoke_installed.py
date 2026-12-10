@@ -131,7 +131,7 @@ def main() -> int:
         rows = {r["id"]: r for r in json.loads(compared_json.read_text(encoding="utf-8"))["files"][0]["checks"]}
         expect(compared.returncode == 0 and rows["urdf_vs_mjcf_joints"]["status"] == "warn", "--compare reports j1's limit mismatch (urdf_vs_mjcf_joints warn)")
     else:
-        say("skip --compare: MuJoCo is not installed (install robocad-check[mjcf])")
+        say("skip --compare: MuJoCo is not installed (pip install mujoco)")
 
     # 6. baseline: the committed one passes; a new finding fails
     if has_mujoco:

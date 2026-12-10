@@ -462,7 +462,7 @@ def _check_xacro(path: Path, root: Path, mesh_roots: list[Path], shown: str, com
     return FileReport(shown, "xacro", "checked", note, _attach_lines(_skip_when_unparsed(_scrub(rows, root)), source, "urdf"))
 
 
-USD_INSTALL_HINT = "USD needs the usd-core package: pip install 'robocad-check[usd]'."
+USD_INSTALL_HINT = "USD needs the usd-core package (the [usd] extra): pip install usd-core."
 
 
 def _allowed_bases(root: Path, mesh_roots: list[Path]) -> list[Path]:
@@ -662,7 +662,7 @@ def _check_mjcf(path: Path, root: Path, mesh_roots: list[Path], shown: str, comp
     try:
         import mujoco  # noqa: F401
     except Exception:
-        return FileReport(shown, "mjcf", "error", "MJCF needs MuJoCo: pip install 'robocad-check[mjcf]'.")
+        return FileReport(shown, "mjcf", "error", "MJCF needs MuJoCo (the [mjcf] extra): pip install mujoco.")
     v2 = engine.load()
     try:
         # v2 corrects the MJCF rows the frozen reader gets wrong (welded bodies, bare frames) and

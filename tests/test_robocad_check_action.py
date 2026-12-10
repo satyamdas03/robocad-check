@@ -84,25 +84,18 @@ def test_example_workflow_parses_and_grants_the_permissions_used():
     assert steps[0]["uses"] == "actions/checkout@v7" and steps[0]["with"]["fetch-depth"] == 0
 
 
-def test_action_installs_the_pinned_pypi_release_and_nothing_from_a_sibling_folder():
-    """The Action lives in its own repository: it installs robocad-check from PyPI at the version
-    it pins, never from a path next to it."""
+def test_action_installs_its_own_checkout_by_default_and_nothing_from_a_sibling_folder():
+    """Until robocad-check is on PyPI the Action installs the package from its own checkout
+    ($GITHUB_ACTION_PATH: the public repository at the ref in `uses:`), so the tag or SHA a workflow
+    pins is the code that runs. PyPI only when a workflow sets version; never a folder next to it."""
     data = action()
-    assert re.fullmatch(r"\d+\.\d+\.\d+", data["inputs"]["version"]["default"])
+    assert data["inputs"]["version"]["default"] == ""
     install = step("Install robocad-check")["run"]
-    assert "GITHUB_ACTION_PATH" not in install and "packages/robocad_check" not in install
-    version = data["inputs"]["version"]["default"]
-    pyproject = (PACKAGE / "pyproject.toml").read_text(encoding="utf-8")
-    assert f'version = "{version}"' in pyproject  # the pin is the version this repo builds
+    assert "GITHUB_ACTION_PATH" in install and "packages/robocad_check" not in install
+    assert "pyproject.toml" in install  # refuses a checkout that holds no package
 
 
-@needs_bash
-@pytest.mark.parametrize("package,mjcf,expected", [
-    ("", "true", "robocad-check[mjcf]==0.1.0"),
-    ("", "false", "robocad-check==0.1.0"),
-    ("./dist/robocad_check-0.1.0-py3-none-any.whl", "true", "./dist/robocad_check-0.1.0-py3-none-any.whl[mjcf]"),
-])
-def test_install_step_asks_pip_for_the_pinned_requirement(tmp_path, package, mjcf, expected):
+def _install_shims(tmp_path: Path) -> tuple[Path, Path]:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     log = tmp_path / "pip_args"
@@ -111,13 +104,44 @@ def test_install_step_asks_pip_for_the_pinned_requirement(tmp_path, package, mjc
     (bin_dir / "robocad-check").write_text("#!/usr/bin/env bash\necho 'robocad-check 0.1.0'\n", encoding="utf-8", newline="\n")
     for shim_file in bin_dir.iterdir():
         shim_file.chmod(0o755)  # without the exec bit, Linux and macOS bash fall through to the real python
+    return bin_dir, log
+
+
+@needs_bash
+@pytest.mark.parametrize("package,version,mjcf,expected", [
+    ("", "", "true", "{own}[mjcf]"),
+    ("", "", "false", "{own}"),
+    ("", "0.1.0", "true", "robocad-check[mjcf]==0.1.0"),
+    ("", "0.1.0", "false", "robocad-check==0.1.0"),
+    ("./dist/robocad_check-0.1.0-py3-none-any.whl", "", "true", "./dist/robocad_check-0.1.0-py3-none-any.whl[mjcf]"),
+])
+def test_install_step_asks_pip_for_the_right_requirement(tmp_path, package, version, mjcf, expected):
+    bin_dir, log = _install_shims(tmp_path)
+    # GitHub gives a native path (backslashes on Windows runners); pip gets forward slashes.
     env = {**os.environ, "PATH": os.pathsep.join([str(bin_dir), os.environ.get("PATH", "")]),
-           "RC_PACKAGE": package, "RC_MJCF": mjcf, "RC_VERSION": "0.1.0"}
+           "GITHUB_ACTION_PATH": str(PACKAGE), "RC_PACKAGE": package, "RC_MJCF": mjcf, "RC_VERSION": version}
     work = tmp_path / "work"
     work.mkdir()
     result = _run_step("Install robocad-check", env, work)
     assert result.returncode == 0, result.stderr
-    assert log.read_text(encoding="utf-8").splitlines()[-1] == expected
+    assert log.read_text(encoding="utf-8").splitlines()[-1] == expected.format(own=PACKAGE.as_posix())
+
+
+@needs_bash
+def test_install_step_refuses_a_checkout_without_the_package(tmp_path):
+    """The RoboCAD layout's action/ folder holds no pyproject.toml: with no package or version the
+    step stops with an error instead of asking pip for something else."""
+    bin_dir, log = _install_shims(tmp_path)
+    empty = tmp_path / "action_copy"
+    empty.mkdir()
+    env = {**os.environ, "PATH": os.pathsep.join([str(bin_dir), os.environ.get("PATH", "")]),
+           "GITHUB_ACTION_PATH": str(empty), "RC_PACKAGE": "", "RC_MJCF": "true", "RC_VERSION": ""}
+    work = tmp_path / "work"
+    work.mkdir()
+    result = _run_step("Install robocad-check", env, work)
+    assert result.returncode != 0
+    assert "::error::" in result.stdout + result.stderr
+    assert not log.exists()
 
 
 # ------------------------------------------------------------------------------------------------
@@ -322,22 +346,23 @@ def test_comment_script_creates_once_then_updates(tmp_path, existing, expected):
 # ------------------------------------------------------------------------------------------------
 # The install step, in a fresh venv (network: pip fetches defusedxml, numpy, trimesh)
 
-_WHEEL = None  # set ROBOCAD_CHECK_WHEEL to install a built wheel instead of the PyPI release
-
 
 @pytest.mark.heavy
 @needs_bash
-@pytest.mark.skipif(not os.environ.get("ROBOCAD_CHECK_WHEEL"), reason="robocad-check is not on PyPI yet: set ROBOCAD_CHECK_WHEEL to a built wheel")
 def test_install_step_in_a_fresh_venv(tmp_path):
-    global _WHEEL
-    _WHEEL = Path(os.environ["ROBOCAD_CHECK_WHEEL"]).resolve().as_posix()
+    """The default path for real: pip builds and installs the package from the Action's own
+    checkout. ROBOCAD_CHECK_WHEEL installs a built wheel through the package input instead."""
+    wheel = os.environ.get("ROBOCAD_CHECK_WHEEL")
     venv = tmp_path / "venv"
     subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True)
     scripts = venv / ("Scripts" if os.name == "nt" else "bin")
+    own = tmp_path / "action_checkout"  # a copy, so the build cannot write into the source tree
+    shutil.copytree(PACKAGE, own, ignore=shutil.ignore_patterns("build", "dist", "*.egg-info", "__pycache__", "tests", "tools"))
     env = {
         **{k: v for k, v in os.environ.items() if k != "PYTHONPATH"},
         "PATH": os.pathsep.join([str(scripts), os.environ.get("PATH", "")]),
-        "RC_PACKAGE": str(_WHEEL) if _WHEEL else "", "RC_MJCF": "false", "RC_VERSION": "0.1.0",
+        "GITHUB_ACTION_PATH": str(own),
+        "RC_PACKAGE": Path(wheel).resolve().as_posix() if wheel else "", "RC_MJCF": "false", "RC_VERSION": "",
     }
     work = tmp_path / "work"
     work.mkdir()

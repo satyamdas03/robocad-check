@@ -50,11 +50,11 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+      # No package input: the Action installs from its own checkout, as it does for users.
       - name: Known findings are reported (fail-on never)
         id: plain
         uses: ./
         with:
-          package: .
           working-directory: test-robot
           changed-only: "false"
           fail-on: never
@@ -63,7 +63,6 @@ jobs:
         id: baselined
         uses: ./
         with:
-          package: .
           working-directory: test-robot
           changed-only: "false"
           baseline: .robocad-baseline.json

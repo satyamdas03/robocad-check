@@ -7,9 +7,9 @@ branding:
 
 inputs:
   version:
-    description: robocad-check version installed from PyPI. Pinned; change it to upgrade.
+    description: "Leave empty to install robocad-check from this Action's own checkout, the code at the ref in uses: (a tag, branch or SHA). Set a release number such as 0.1.0 to install that release from PyPI instead, once it is published there."
     required: false
-    default: "0.1.0"
+    default: ""
   working-directory:
     description: Folder inside the repository to run in. paths, mesh-roots, exclude and baseline are relative to it.
     required: false
@@ -55,7 +55,7 @@ inputs:
     required: false
     default: "3.12"
   package:
-    description: "Install this instead of robocad-check from PyPI: a wheel path, a URL or a folder (for testing a build). Use version to pick a PyPI release."
+    description: "Install this instead: a wheel path, a URL or a folder (for testing a build). Overrides version and the Action's own checkout."
     required: false
     default: ""
   token:
@@ -115,8 +115,17 @@ runs:
         if [ "$RC_MJCF" = "true" ]; then extras="[mjcf]"; fi
         if [ -n "$RC_PACKAGE" ]; then
           spec="${RC_PACKAGE}${extras}"
-        else
+        elif [ -n "$RC_VERSION" ]; then
           spec="robocad-check${extras}==${RC_VERSION}"
+        else
+          # The Action's own checkout: the repository at the ref in uses:, so a tag pins the code.
+          own="${GITHUB_ACTION_PATH:-}"
+          own="${own//\\//}"
+          if [ -z "$own" ] || [ ! -f "$own/pyproject.toml" ]; then
+            echo "::error::no robocad-check package in this Action's checkout ($own): set the version or package input"
+            exit 2
+          fi
+          spec="${own}${extras}"
         fi
         python -m pip install --disable-pip-version-check --quiet "$spec"
         robocad-check --version
