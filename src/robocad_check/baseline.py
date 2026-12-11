@@ -26,7 +26,7 @@ class BaselineError(ValueError):
 
 def _key(path: str, row: dict, location: dict) -> tuple[str, str, str, str, str]:
     kind = str(location.get("kind") or "file")
-    name = "" if kind == "file" else str(location.get("name") or "")
+    name = "" if kind in ("file", "line") else str(location.get("name") or "")  # a line number moves: not part of the key
     return (path, str(row.get("id")), kind, name, str(row["status"]))
 
 

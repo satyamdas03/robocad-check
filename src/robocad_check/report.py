@@ -58,7 +58,8 @@ def totals(files) -> dict:
     return out
 
 
-def to_json(files, *, exit_code: int, fail_on: str, selection: dict, engine: dict, baseline: dict | None = None) -> dict:
+def to_json(files, *, exit_code: int, fail_on: str, selection: dict, engine: dict, baseline: dict | None = None,
+            training_path: dict | None = None) -> dict:
     out = {
         "tool": "robocad-check",
         "version": __version__,
@@ -68,12 +69,15 @@ def to_json(files, *, exit_code: int, fail_on: str, selection: dict, engine: dic
         "totals": totals(files),
         "exit_code": exit_code,
         "files": [
-            {"path": f.path, "format": f.format, "status": f.status, "note": f.note, "checks": f.rows}
+            {"path": f.path, "format": f.format, "status": f.status, "note": f.note, "checks": f.rows,
+             **({"training_path": f.training_path} if getattr(f, "training_path", "") else {})}
             for f in files
         ],
     }
     if baseline is not None:
         out["baseline"] = baseline
+    if training_path is not None:
+        out["training_path"] = training_path
     return out
 
 

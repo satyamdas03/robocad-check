@@ -13,7 +13,7 @@ import sys
 import textwrap
 from pathlib import Path
 
-from robocad_check import __version__, baseline, core, datasheet, default_pose, engine, fixer, isaac_cfg, maker, meshes, one_change, report
+from robocad_check import __version__, baseline, core, datasheet, default_pose, engine, fixer, isaac_cfg, limits, maker, meshes, one_change, report, trainpath, zero_action
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -54,6 +54,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="the same robot in the other format (MJCF for a URDF, URDF for an MJCF), inside --root; adds the "
              "urdf_vs_mjcf and urdf_vs_mjcf_joints rows. Needs exactly one model file",
     )
+    parser.add_argument(
+        "--limits-config", action="append", default=[], metavar="PATH",
+        help="a training config (.py, .yaml, or another robot file) inside --root (repeatable); adds a config_limits "
+             "row comparing each URDF / MJCF's per-joint effort and velocity limits with it (see 'robocad-check limits')",
+    )
+    parser.add_argument(
+        "--entry", default=None, metavar="PATH",
+        help="the training script (inside --root): tag each file and its xml_strict / config_limits rows as on the "
+             "training path or not reached; Python is read, never run",
+    )
+    parser.add_argument("--task", default=None, metavar="NAME", help="with --entry: the registered task the run trains")
     # Corrected-file output. Fixers register under the robocad_check.fixers entry-point group as
     # fix(path: Path, rows: list[dict], out_dir: Path, *, mesh_boxes=None) -> {"written", "diff",
     # "sentences"}; the built-in one (robocad_check.fixer) always runs.
@@ -217,6 +228,49 @@ def default_pose_main(argv: list[str]) -> int:
     return result["exit_code"]
 
 
+def zero_action_main(argv: list[str]) -> int:
+    """``robocad-check zero-action TARGETS CONFIG``: a deploy wrapper's joint targets at zero action against the training reference."""
+    parser = argparse.ArgumentParser(
+        prog="robocad-check zero-action",
+        description=(
+            "Compare the joint targets a deployment wrapper sends at zero policy action (a dump you record with "
+            "python -m robocad_check.record_zero_action, a name,value CSV, or a deploy YAML's default_angles) with the "
+            "training reference angles (legged_gym default_joint_angles, Isaac Lab init_state joint_pos, or a YAML "
+            "default_joint_angles map), and with the model's keyframe when --model is given. Nothing of yours is run. "
+            "It says where they differ, not which is right."
+        ),
+    )
+    parser.add_argument("targets", help="the wrapper's targets at zero action: .json, .csv, or a deploy .yaml")
+    parser.add_argument("config", help="the training config: Python (read, never run) or YAML")
+    parser.add_argument("--model", default=None, metavar="MJCF", help="add the model's keyframe (else qpos0) as a third column; "
+                        "its actuator order pairs a target list that has no joint names")
+    parser.add_argument("--order", default=None, metavar="FILE", help="joint names for a target list with no names: one per line, or a JSON/YAML list")
+    parser.add_argument("--key", default=None, metavar="NAME", help="the MJCF keyframe to use when the model has more than one")
+    parser.add_argument("--line", type=int, default=None, metavar="N", help="the line of the dict to use when the config has more than one")
+    parser.add_argument("--json", dest="json_out", default=None, metavar="PATH", help="write the result (with its report row) as JSON here")
+    parser.add_argument("--sarif", dest="sarif_out", default=None, metavar="PATH", help="write the zero_action row as SARIF here")
+    parser.add_argument("-q", "--quiet", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        result = zero_action.check(Path(args.targets), Path(args.config), model=Path(args.model) if args.model else None,
+                                   order=Path(args.order) if args.order else None, key=args.key, line=args.line)
+    except zero_action.UsageError as exc:
+        print(f"robocad-check zero-action: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:  # noqa: BLE001 - an unreadable file is reported, not raised
+        print(f"robocad-check zero-action: cannot read the files: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+    row = zero_action.row(result)
+    if args.json_out:
+        _write(args.json_out, json.dumps({**result, "row": row}, indent=2) + "\n")
+    if args.sarif_out:
+        item = core.FileReport(path=Path(args.targets).as_posix(), format="zero_action", status="checked", rows=[row])
+        _write(args.sarif_out, report.dumps(report.to_sarif([item])))
+    if not args.quiet:
+        print("\n".join(zero_action.lines(result)))
+    return result["exit_code"]
+
+
 def one_change_main(argv: list[str]) -> int:
     """``robocad-check one-change A B --out DIR``: one copy of B per pair-compare difference, each with one value from A."""
     parser = argparse.ArgumentParser(
@@ -249,9 +303,46 @@ def one_change_main(argv: list[str]) -> int:
     return index["exit_code"]
 
 
+def limits_main(argv: list[str]) -> int:
+    """``robocad-check limits MODEL CONFIG [CONFIG...]``: per-joint effort and velocity limits, robot file vs training configs."""
+    parser = argparse.ArgumentParser(
+        prog="robocad-check limits",
+        description=(
+            "Compare a URDF's or MJCF's per-joint effort and velocity limits with training configs (Isaac Lab actuator "
+            "configs, legged_gym-style dicts, YAML) or another robot file. Per joint: model value, config value, ratio. "
+            "Configs are read, never run. It says where they differ, not which is right."
+        ),
+    )
+    parser.add_argument("model", help="a .urdf or MJCF .xml file")
+    parser.add_argument("configs", nargs="+", metavar="CONFIG", help=".py, .yaml / .yml, .urdf or MJCF .xml")
+    parser.add_argument("--entry", default=None, metavar="PATH", help="the training script: tag each file on the training path or not (read, never run)")
+    parser.add_argument("--task", default=None, metavar="NAME", help="with --entry: the registered task the run trains (Isaac Lab id or legged_gym name)")
+    parser.add_argument("--root", default=".", help="with --entry: the repository the walk stays inside (default: .)")
+    parser.add_argument("--json", dest="json_out", default=None, metavar="PATH", help="write the result as JSON here")
+    parser.add_argument("-q", "--quiet", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        result = limits.check(Path(args.model), [Path(c) for c in args.configs])
+        if args.entry:
+            walk = trainpath.walk(Path(args.entry), Path(args.root), args.task)
+            limits.tag(result, walk, Path(args.model), [Path(c) for c in args.configs])
+    except (limits.UsageError, trainpath.UsageError) as exc:
+        print(f"robocad-check limits: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:  # noqa: BLE001 - an unreadable file is reported, not raised
+        print(f"robocad-check limits: cannot read the files: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+    if args.json_out:
+        _write(args.json_out, json.dumps(result, indent=2) + "\n")
+    if not args.quiet:
+        print("\n".join(limits.lines(result)))
+    return result["exit_code"]
+
+
 SUBCOMMANDS = {
     "gen-cfg": gen_cfg_main, "check-cfg": check_cfg_main, "datasheet": datasheet_main, "maker-values": maker_values_main,
-    "default-pose": default_pose_main, "one-change": one_change_main,
+    "default-pose": default_pose_main, "one-change": one_change_main, "limits": limits_main,
+    "zero-action": zero_action_main,
 }
 
 
@@ -295,6 +386,11 @@ def _run_fixers(fixers: dict, files: list, root: Path, mesh_roots: list[Path], f
             continue
         if item.format == "mjcf" and any(row.get("id") == "mesh_path_unsafe" for row in item.rows):
             continue  # MuJoCo was not run on it; the fixer would read the same paths
+        if any(row.get("id") == "xml_strict" for row in item.rows):
+            # A corrected copy is written by a strict XML parser, which rejects this file.
+            item.note = (item.note + " " if item.note else "") + (
+                "No corrected copy: a strict XML parser rejects this file (see xml_strict); remove the nested comment first.")
+            continue
         path = root / item.path
         boxes = frame_boxes = None
         if item.format == "urdf":
@@ -339,6 +435,22 @@ def _compare_path(text: str, root: Path, mesh_roots: list[Path], candidates: lis
         return None, "works with URDF, MJCF and xacro models, not USD"
     if resolved.suffix.lower() in (".xml", ".mjcf") and core.mjcf_unsafe_paths(resolved, root, mesh_roots):
         return None, "the MJCF names paths outside the repository, so MuJoCo was not run on it"
+    return resolved, ""
+
+
+def _limits_config_path(text: str, root: Path) -> tuple[Path | None, str]:
+    """A --limits-config file, or the reason it cannot be used. Like --compare, it must sit inside --root."""
+    given = Path(text)
+    path = given if given.is_absolute() else root / given
+    try:
+        resolved = path.resolve()
+        resolved.relative_to(root.resolve())
+    except (OSError, ValueError):
+        return None, "the file must be inside --root"
+    if not resolved.is_file():
+        return None, "file not found"
+    if resolved.suffix.lower() not in (".py", *limits.YAML_SUFFIXES, *limits.MODEL_SUFFIXES):
+        return None, "must be .py, .yaml / .yml, .urdf or an MJCF .xml"
     return resolved, ""
 
 
@@ -401,7 +513,24 @@ def main(argv: list[str] | None = None) -> int:
         if problem:
             print(f"robocad-check: --compare {args.compare}: {problem}", file=sys.stderr)
             return 2
-    every = [r for r in (core.check_file(p, root, mesh_roots, compare=compare) for p in candidates) if r is not None]
+    limits_configs = []
+    for text in args.limits_config:
+        config, problem = _limits_config_path(text, root)
+        if problem:
+            print(f"robocad-check: --limits-config {text}: {problem}", file=sys.stderr)
+            return 2
+        limits_configs.append(config)
+    walk = None
+    if args.entry:
+        try:
+            walk = trainpath.walk(Path(args.entry), root, args.task)
+        except trainpath.UsageError as exc:
+            print(f"robocad-check: {exc}", file=sys.stderr)
+            return 2
+    every = [r for r in (core.check_file(p, root, mesh_roots, compare=compare, limits_configs=limits_configs) for p in candidates) if r is not None]
+    if walk is not None:
+        for item in every:
+            trainpath.tag_report(item, walk, root)
     keep = {core.rel(p, root) for p in selected}
     files = [r for r in every if r.path in keep]
 
@@ -425,7 +554,8 @@ def main(argv: list[str] | None = None) -> int:
         code = 0
 
     engine_info = {"mode": engine.MODE, "sha256": core.engine_hashes()}
-    _write(args.json_out, report.dumps(report.to_json(files, exit_code=code, fail_on=args.fail_on, selection=selection, engine=engine_info, baseline=baseline_info)))
+    _write(args.json_out, report.dumps(report.to_json(files, exit_code=code, fail_on=args.fail_on, selection=selection, engine=engine_info, baseline=baseline_info,
+                                                      training_path=walk.summary() if walk is not None else None)))
     _write(args.sarif, report.dumps(report.to_sarif(every, uri_prefix="/".join(parts))))
     _write(args.junit, report.to_junit(files, fail_on=args.fail_on))
     markdown = report.to_markdown(files, exit_code=code, fail_on=args.fail_on, selection=selection, baseline=baseline_info)

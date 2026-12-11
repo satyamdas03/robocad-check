@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class Target:
-    kind: str  # "link" | "joint" | "mesh" | "file"
+    kind: str  # "link" | "joint" | "mesh" | "file" | "line" (name is the line number)
     name: str
 
 
@@ -65,6 +65,10 @@ def targets(row: dict) -> list[Target]:
         "inertia_mirror": lambda: link([n for f in m.get("flagged") or [] if isinstance(f, dict) for n in _names([f.get("left"), f.get("right")])]),
         "inertia_frame": lambda: link(_field(m.get("links"), "link")),
         "collision_duplicate": lambda: link(_field(m.get("duplicates"), "link")),
+        "config_limits": lambda: joint(_field(m.get("differ"), "joint")),
+        # The strict parser's own line in the model file; an included file's problem points at line 1.
+        "xml_strict": lambda: [Target("line", str(f["line"])) for f in m.get("files") or []
+                               if isinstance(f, dict) and f.get("main") and isinstance(f.get("line"), int)],
     }
     found = table.get(check, lambda: [])()
     unique: list[Target] = []
@@ -100,6 +104,8 @@ class LineIndex:
         return lo + 1
 
     def find(self, target: Target) -> int:
+        if target.kind == "line":
+            return int(target.name) if target.name.isdigit() and int(target.name) > 0 else 1
         if target.kind == "link":
             tag = "body" if self.fmt == "mjcf" else "link"
             return self._elements.get((tag, target.name), 1)

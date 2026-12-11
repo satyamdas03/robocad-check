@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
+import io
 import json
 import os
 import subprocess
@@ -29,7 +30,7 @@ from pathlib import Path
 
 from defusedxml import ElementTree as ET
 
-from robocad_check import engine, locate, meshes
+from robocad_check import engine, locate, meshes, xmlstrict
 
 DEFAULT_PATTERNS = ("**/*.urdf", "**/*.xml", "**/*.mjcf", "**/*.xacro", "**/*.usd", "**/*.usda", "**/*.usdc", "**/*.usdz")
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".tox", ".mypy_cache", ".pytest_cache"}
@@ -45,6 +46,7 @@ class FileReport:
     status: str  # checked | skipped | error
     note: str = ""
     rows: list[dict] = field(default_factory=list)
+    training_path: str = ""  # set with --entry: trainpath's tag for this file
 
     def count(self, status: str) -> int:
         return sum(1 for row in self.rows if row.get("status") == status)
@@ -121,6 +123,15 @@ def root_tag(path: Path) -> str | None:
         for _event, element in ET.iterparse(str(path), events=("start",)):
             return element.tag
     except Exception:
+        pass
+    # A comment nested in a comment above the root stops a strict read before it; MuJoCo reads past it.
+    fixed = xmlstrict._lenient_file(path)
+    if fixed is None:
+        return None
+    try:
+        for _event, element in ET.iterparse(io.BytesIO(fixed[0]), events=("start",)):
+            return element.tag
+    except Exception:
         return None
     return None
 
@@ -141,7 +152,8 @@ def mesh_paths(path: Path, root: Path, mesh_roots: list[Path]) -> set[str]:
     if path.suffix.lower() != ".urdf":
         return set()
     try:
-        tree = ET.parse(str(path)).getroot()
+        with xmlstrict.lenient_reading():  # a nested comment: read as the checks read it
+            tree = ET.parse(str(path)).getroot()
     except Exception:
         return set()
     out: set[str] = set()
@@ -185,9 +197,33 @@ def _attach_lines(rows: list[dict], text: str, fmt: str) -> list[dict]:
     return rows
 
 
-def check_file(path: Path, root: Path, mesh_roots: list[Path], *, compare: Path | None = None) -> FileReport | None:
+def check_file(path: Path, root: Path, mesh_roots: list[Path], *, compare: Path | None = None,
+               limits_configs: list[Path] | None = None) -> FileReport | None:
     """One file's report, or None for a file that is not a robot model (ignored, not counted).
-    ``compare``: the same robot in the other format (the CLI's --compare), for the pair rows."""
+    ``compare``: the same robot in the other format (the CLI's --compare), for the pair rows.
+    ``limits_configs``: training configs (the CLI's --limits-config) for the ``config_limits`` row."""
+    report = _check_file(path, root, mesh_roots, compare=compare)
+    refused = report is not None and any(row.get("id") == "mesh_path_unsafe" for row in report.rows)
+    if report is not None and limits_configs and report.status == "checked" and report.format in ("urdf", "mjcf") and not refused:
+        report.rows.append(_limits_row(path, root, limits_configs, report.format))
+    return report
+
+
+def _limits_row(path: Path, root: Path, configs: list[Path], fmt: str) -> dict:
+    from robocad_check import limits
+
+    try:
+        result = limits.check(path, configs, names=[rel(path, root), *(rel(c, root) for c in configs)])
+        row = limits.row(result)
+    except Exception as exc:  # an unreadable config is said in the row, not raised
+        row = {"id": "config_limits", "status": "info", "measured": {"configs": [rel(c, root) for c in configs]},
+               "threshold": {"rule": "the configs can be read"}, "explanation": f"Limits not compared: {exc}"}
+    with xmlstrict.lenient_reading():
+        text = path.read_text(encoding="utf-8", errors="replace")
+    return _attach_lines(_scrub([row], root), text, fmt)[0]
+
+
+def _check_file(path: Path, root: Path, mesh_roots: list[Path], *, compare: Path | None = None) -> FileReport | None:
     shown = rel(path, root)
     suffix = path.suffix.lower()
     plugin = _plugins("robocad_check.readers").get(suffix)
@@ -207,10 +243,27 @@ def check_file(path: Path, root: Path, mesh_roots: list[Path], *, compare: Path 
         tag = root_tag(path)
         if suffix == ".xml" and tag != "mujoco":
             return None
-        return _check_mjcf(path, root, mesh_roots, shown, compare)
+        with xmlstrict.lenient_reading():
+            return _check_mjcf(path, root, mesh_roots, shown, compare)
     if suffix == ".urdf":
-        return _check_urdf(path, root, mesh_roots, shown, compare)
+        with xmlstrict.lenient_reading():
+            return _check_urdf(path, root, mesh_roots, shown, compare)
     return None
+
+
+def strict_rows(files: list[Path], root: Path, loader: str) -> list[dict]:
+    """The ``xml_strict`` row (a list of zero or one) for a model file (first) and the files it pulls in."""
+    found = []
+    for index, path in enumerate(files):
+        problem = xmlstrict.problem(path)
+        if problem is not None:
+            found.append((rel(path, root), problem, index == 0))
+    row = xmlstrict.row(found, loader=loader)
+    return [row] if row else []
+
+
+URDF_LOADER = "A lenient XML reader (TinyXML2, as MuJoCo uses)"
+MJCF_LOADER = "MuJoCo"
 
 
 UNSAFE_RULE = {
@@ -291,7 +344,15 @@ def mjcf_unsafe_paths(path: Path, root: Path, mesh_roots: list[Path]) -> dict[st
     defusedxml refuses, a missing include), an include chain deeper than ``MAX_INCLUDE_DEPTH``, or
     an unknown ``file*`` attribute, or any ``<model file=...>`` sub-model (it starts its own folder
     scope, which this scan does not model) is reported as unsafe, because MuJoCo might open what
-    this scan never saw."""
+    this scan never saw.
+
+    Files are read as MuJoCo reads them (``xmlstrict``): a comment nested in a comment does not stop
+    the scan, and an element after the inner ``-->`` is screened, because MuJoCo builds it."""
+    with xmlstrict.lenient_reading():
+        return _mjcf_unsafe_paths(path, root, mesh_roots)
+
+
+def _mjcf_unsafe_paths(path: Path, root: Path, mesh_roots: list[Path]) -> dict[str, str]:
     bases = [root, *mesh_roots]
     out: dict[str, str] = {}
     files = _mjcf_tree(path, root, bases, out)
@@ -382,9 +443,9 @@ def _mjcf_tree(main: Path, root: Path, bases: list[Path], out: dict[str, str]) -
     return files
 
 
-# Rows that still say something true about a file that did not parse: the parse failure itself, and a
-# mesh-path refusal (the path screen never needs the model to be whole).
-_KEPT_WHEN_UNPARSED = frozenset({"parse", "mesh_path_unsafe"})
+# Rows that still say something true about a file that did not parse: the parse failure itself, a
+# mesh-path refusal (the path screen never needs the model to be whole), and xml_strict (about the text).
+_KEPT_WHEN_UNPARSED = frozenset({"parse", "mesh_path_unsafe", "xml_strict"})
 
 
 def _skip_when_unparsed(rows: list[dict]) -> list[dict]:
@@ -432,6 +493,7 @@ def _check_urdf(path: Path, root: Path, mesh_roots: list[Path], shown: str, comp
         rows = package_rows(rows, info.unresolved_packages)
         if info.rejected:
             rows.append(unsafe_row(info.rejected))
+        rows += strict_rows([path], root, URDF_LOADER)
     except Exception as exc:
         return FileReport(shown, "urdf", "error", f"checks crashed: {type(exc).__name__}: {exc}")
     return FileReport(shown, "urdf", "checked", note, _attach_lines(_skip_when_unparsed(_scrub(rows, root)), text, "urdf"))
@@ -699,10 +761,12 @@ def _takes_root(v2) -> bool:
 
 def _check_mjcf(path: Path, root: Path, mesh_roots: list[Path], shown: str, compare: Path | None = None) -> FileReport:
     rejected = mjcf_unsafe_paths(path, root, mesh_roots)
+    screened = [source for source, _tree in _mjcf_tree(path, root, [root, *mesh_roots], {})]
+    strict = strict_rows(screened or [path], root, MJCF_LOADER)
     if rejected:
         text = path.read_text(encoding="utf-8", errors="replace")
         note = "MuJoCo was not run: the file names paths outside the repository, or a file could not be screened."
-        return FileReport(shown, "mjcf", "checked", note, _attach_lines([unsafe_row(rejected)], text, "mjcf"))
+        return FileReport(shown, "mjcf", "checked", note, _attach_lines(_scrub([unsafe_row(rejected), *strict], root), text, "mjcf"))
     try:
         import mujoco  # noqa: F401
     except Exception:
@@ -713,6 +777,7 @@ def _check_mjcf(path: Path, root: Path, mesh_roots: list[Path], shown: str, comp
         # sizes bodies from their geoms; meshes resolve under the compiler's meshdir, which may climb
         # (``../meshes``) as far as the repository root that mjcf_unsafe_paths screened against.
         rows = v2.checks(path, compare_path=compare, root=root) if _takes_root(v2) else v2.checks(path, compare_path=compare)
+        rows = [*rows, *strict]
     except Exception as exc:
         return FileReport(shown, "mjcf", "error", f"checks crashed: {type(exc).__name__}: {exc}")
     text = path.read_text(encoding="utf-8", errors="replace")

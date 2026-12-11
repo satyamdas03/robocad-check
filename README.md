@@ -53,6 +53,10 @@ Model files in a pull request are untrusted, so a mesh or asset path is read onl
 
 USD (`.usd`, `.usda`, `.usdc`, `.usdz`) is checked when the `[usd]` extra is installed; without it those files are reported as skipped with the install hint. Every reference and sublayer is resolved before a stage is opened; one that points outside the repository or a `--mesh-root` fails the file (exit 2).
 
+## Strict XML (`xml_strict`)
+
+MuJoCo reads XML with TinyXML2, which ends a comment at the first `-->` and accepts `--` inside one. XML 1.0 does not, so a comment nested in a comment (`<!-- old <!-- inner --> tail -->`) loads in MuJoCo but is refused by strict parsers: Python's expat, lxml, xmllint, ROS Python tooling. Such a URDF or MJCF (or an MJCF include) is read the way TinyXML2 reads it: the comment ends at the first `-->`, so anything between that and the outer `-->` is part of the model and is checked and screened. Every other check runs as usual, and an `xml_strict` warn row gives the strict parser's line, column (1-based) and reason, and the line of the comment that caused it. It blocks a run only with `--fail-on warn`. Only this comment problem is read leniently; a file with any other strict XML error is reported as before. Xacro files are never read leniently, because ROS xacro parses strictly.
+
 ## GitHub Action
 
 This repository is also a GitHub Action. It installs robocad-check from its own checkout, so the tag or commit in `uses:` is the code that runs, and runs it on the models a push or pull request touches: pass or fail on the job, a summary in the job summary, SARIF so findings show as code-scanning alerts on the right line, JUnit XML, and optionally one pull request comment that updates in place.
@@ -141,6 +145,69 @@ robocad-check default-pose robot.urdf robot_cfg.py --line 40    # name the dict 
 ```
 
 The model side is the MJCF keyframe, or `qpos0` (each joint's `ref`) when there is none. A URDF has no field for a default pose, so it is reported as not stated and only the joint names are checked. The config side is a legged_gym `default_joint_angles` dict (exact joint names) or an Isaac Lab `init_state` `joint_pos` dict (regular-expression keys, matched in full); the config is read with `ast`, never run. Per joint the output gives the model value, the config value and the difference. Joints named on one side only are listed by name; a joint matched by more than one key is named and not compared; with several keyframes or dicts the command refuses until one is named. It says where the two differ, not which is right. A difference exits 1; refusals exit 0. CLI only.
+
+## Deploy wrapper at zero action (`zero-action`)
+
+```bash
+robocad-check zero-action zero_action.json go2_config.py --model go2.xml       # recorded targets vs training vs model
+robocad-check zero-action deploy/configs/go2.yaml go2_config.py --model go2.xml   # a deploy YAML, read statically
+```
+
+A policy's action is an offset: the deployment wrapper sends `reference + scale x action` to the joints. If the wrapper's reference angles are not the ones the policy was trained around, every command is offset, even when the model's keyframe and the training config agree (unitree_ros issue #157 had this shape). At zero action the wrapper's targets are its reference, so this compares them with the training reference joint by joint, and with the model's keyframe (else qpos0, as `default-pose` reads it) when `--model` is given. Per joint: wrapper target, training reference, model value, the difference (wrapper minus training), and which side stands apart ("wrapper differs from training and model"). Within 0.001 rad counts as the same; any difference exits 1, bad input exits 2. It says where they differ, not which is right.
+
+The wrapper is never run or imported here. Two ways in:
+
+- Record what it sends, in your own environment, with zero action, and write it out with the helper (it only writes JSON):
+
+  ```python
+  import numpy as np
+  from robocad_check.record_zero_action import write
+
+  wrapper = build_wrapper_as_deployed()            # your code, unchanged
+  targets = wrapper.compute_joint_targets(np.zeros(wrapper.num_actions))
+  write(wrapper.joint_names, targets, "zero_action.json")
+  ```
+
+  or `python -m robocad_check.record_zero_action --names a,b --targets 0.1,0.8 --out zero_action.json`. JSON `{"joint": value}` and CSV `name,value` also work.
+- A deploy config read statically (unitree_rl_gym `deploy_mujoco` style: `default_angles` and `action_scale`; target = `default_angles` + scale x 0). The report says "read from deploy config, not recorded".
+
+A target list with no joint names is paired with `--order FILE` (one joint name per line, or a JSON / YAML list), else with the actuator order of the `--model` MJCF, and the report says which order was used. When the lengths differ, when the MJCF only `<include>`s its robot (pass the included file), or when there is no order, the check refuses; it never guesses an order. The training side is read as in `default-pose` (legged_gym `default_joint_angles`, Isaac Lab `init_state` `joint_pos` regular expressions, `--line N`) or from a YAML `default_joint_angles` map. Joints on one side only are named. `--json` writes the result with its `zero_action` row; `--sarif` writes the row with one result per joint that differs, at its line in the targets file. An MJCF with no keyframe starts at qpos0 (0 for most joints), so its column differs from a bent-knee reference; that is reported as "model differs from wrapper and training".
+
+## Joint limits against training configs
+
+```bash
+robocad-check limits go2.urdf go2_cfg.py                  # URDF effort/velocity vs Isaac Lab actuator configs
+robocad-check limits rpl.xml train.yaml robot_cfg.py      # MJCF vs two configs, one table
+robocad-check --limits-config cfg/go2_cfg.py              # the same as a config_limits row in every report
+```
+
+Per joint and quantity (effort, velocity) it gives the robot file's value, each config's value with its file and line, and the ratio (config / model); values differ when the ratio is off 1 by more than 0.5%. It says where they differ, not which is right.
+
+- URDF: `<limit effort velocity>`.
+- MJCF, read with default classes as MuJoCo does: the smallest of the joint's `actuatorfrcrange`, an actuator's `forcerange` times `|gear|`, and, for a motor-type actuator (force = gain x control), `ctrlrange` times `|gear x gain|`. A position or velocity actuator's `ctrlrange` is a target, never read as a torque. MJCF states no velocity limit.
+- Python, read with `ast` and never run: Isaac Lab actuator configs (`joint_names_expr` with `effort_limit`, `effort_limit_sim`, `velocity_limit`, `velocity_limit_sim`; a number, a module constant, or a dict of regular expressions), dicts such as `torque_limits = {...}`, and lists paired with a `joint_names` list (or `dof_names`, `motor_names`), as assignments or as keywords (`replace(cfg, dof_effort_limit_list=[...])`). When one file holds several robot configs (an `ArticulationCfg`, an `X.actuators = {...}` set, a class), each is its own column, named `file.py [X]`.
+- A list with no joint names beside it (`motor_effort_limit_list: [...]`) is read in the model's joint order only when the model is MJCF (its document order is MuJoCo's; a URDF's need not be the simulator's) and the list has exactly one value per joint; the field and a note say so. Any other unnamed list is listed as not read.
+- YAML (`pip install 'robocad-check[yaml]'`): the same names as keys, a map of joint name or regular expression to number, or a group with `joint_names_expr`.
+- Not read: actuators described by a torque–speed curve (fields such as `Y1` / `X1`) and limits computed at run time. Such a config gives no value for those joints, and the joints are listed.
+
+A key with regular-expression characters is matched in full against the joint names, as Isaac Lab does; any other key must equal a name. A joint matched by keys with different values is named and not compared. Keys that match no joint, joints with no config value, and values the reader could not read (with file and line) are listed, never guessed. A difference exits 1. With `--limits-config` (inside `--root`, repeatable) each URDF and MJCF report gets a `config_limits` row: warn when a value differs, pass when all compared values agree, info when nothing could be compared; it is in the JSON and SARIF like any row.
+
+## Which config the training uses (`--entry`)
+
+```bash
+robocad-check --limits-config cfg/go2_cfg.py --entry scripts/train.py --task Flat-Go2-v0
+robocad-check limits go2.urdf a_cfg.py b_cfg.py --entry scripts/train.py --task go2 --root .
+```
+
+A mismatch in a config the training never loads matters less than one in the config it trains with. `--entry` names the training script; the files it reaches are found by reading Python with `ast`, never by running it:
+
+- imports that resolve to a file inside `--root` (each package's `__init__.py` on the way counts); imports of installed packages are left out;
+- `importlib.import_module("literal")`; Isaac Lab's `import_packages(__name__, ...)` (every subpackage `__init__.py`);
+- string paths to `.yaml`, `.xml`, `.urdf`, `.mjcf` and USD files, beside the file or under the root; a path after a placeholder (`'{LEGGED_GYM_ROOT_DIR}/resources/a.urdf'`, an f-string, `os.path.join(X, "a.urdf")`) is matched by its ending under the root, and the walk says which file matched;
+- Isaac Lab `gym.register(id=..., kwargs={"..._entry_point": ...})` targets (a string with `{__name__}`, `{module.__name__}` or a module-level string constant filled in, `"pkg:file.yaml"`, or an imported class) and legged_gym `task_registry.register("name", Env, Cfg(), TrainCfg())` configs;
+- inside a reached YAML file, values that name a model or config file; inside a reached MJCF, `<include file>`.
+
+The task is picked at run time, so `--task NAME` names it: only that task's registered configs count, and a config registered only for another task is tagged "not on the training path: registered for task ...". Without `--task` every registered task counts, and the walk says so. Each file in the report, and each file an `xml_strict` or `config_limits` row names, is tagged "on the training path" or "not reached from --entry". When one file holds several robot configs, each `config_limits` column is tagged by name: "not used on the training path" when the file is reached but no reached file names that config (directly, or through another definition in the same file that a reached file names, such as `B = A.copy()`). A file the registering file imports only to register another task (legged_gym's `envs/__init__.py`) is not on the path for this task; a config the chosen task's config imports (a flat config subclassing the rough one) is. What the walk cannot follow (a computed import, `eval` or `exec`) is listed with file and line, and then every "not reached" or "not used" tag adds "(walk incomplete: N not followed)", since "not reached" is then not proof. Paths read from configs are looked up only inside `--root` (a network or absolute path is never opened). Every import in a reached file counts, including ones inside functions that may never run, and a string path counts for the whole file that writes it, whichever config in that file names it. A placeholder path that matches no file under the root (an output such as `params/env.yaml`) is a note, not a gap.
 
 ## One change at a time
 
