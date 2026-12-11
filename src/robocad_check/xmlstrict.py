@@ -196,7 +196,9 @@ def _read_bytes(self):
 def _read_text(self, encoding=None, errors=None, newline=None):
     found = _repaired(self)
     if not found:
-        return _ORIGINAL["read_text"](self, encoding=encoding, errors=errors, newline=newline)
+        # ``newline`` exists on Path.read_text only from Python 3.13: pass it on only when given.
+        extra = {} if newline is None else {"newline": newline}
+        return _ORIGINAL["read_text"](self, encoding=encoding, errors=errors, **extra)
     with io.TextIOWrapper(io.BytesIO(found[0]), encoding=io.text_encoding(encoding), errors=errors, newline=newline) as stream:
         return stream.read()
 
