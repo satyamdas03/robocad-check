@@ -314,15 +314,21 @@ def limits_main(argv: list[str]) -> int:
         ),
     )
     parser.add_argument("model", help="a .urdf or MJCF .xml file")
-    parser.add_argument("configs", nargs="+", metavar="CONFIG", help=".py, .yaml / .yml, .urdf or MJCF .xml")
+    parser.add_argument("configs", nargs="*", metavar="CONFIG", help=".py, .yaml / .yml, .urdf or MJCF .xml")
+    parser.add_argument("--recorded", action="append", default=[], metavar="FILE",
+                        help="limits recorded in your own simulator (python -m robocad_check.record_limits writes it); repeatable")
     parser.add_argument("--entry", default=None, metavar="PATH", help="the training script: tag each file on the training path or not (read, never run)")
     parser.add_argument("--task", default=None, metavar="NAME", help="with --entry: the registered task the run trains (Isaac Lab id or legged_gym name)")
-    parser.add_argument("--root", default=".", help="with --entry: the repository the walk stays inside (default: .)")
+    parser.add_argument("--root", default=".", help="the repository a config's imports and the --entry walk stay inside (default: .)")
     parser.add_argument("--json", dest="json_out", default=None, metavar="PATH", help="write the result as JSON here")
     parser.add_argument("-q", "--quiet", action="store_true")
     args = parser.parse_args(argv)
+    if not args.configs and not args.recorded:
+        print("robocad-check limits: give at least one CONFIG or --recorded FILE", file=sys.stderr)
+        return 2
     try:
-        result = limits.check(Path(args.model), [Path(c) for c in args.configs])
+        result = limits.check(Path(args.model), [Path(c) for c in args.configs], root=Path(args.root),
+                              recorded=[Path(r) for r in args.recorded])
         if args.entry:
             walk = trainpath.walk(Path(args.entry), Path(args.root), args.task)
             limits.tag(result, walk, Path(args.model), [Path(c) for c in args.configs])

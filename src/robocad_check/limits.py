@@ -22,7 +22,15 @@ What is read (nothing is run: Python is read with ``ast``, YAML with ``yaml.comp
     velocity, vel or speed together with limit or max (``torque_limits = {...}``, legged_gym style).
   - lists of numbers under such a name, paired with a ``joint_names`` list of the same length in the
     same class or module.
-  Anything else (a call, a computed value) is listed as not read, with its line.
+  Values are folded from constants (``pyread``: arithmetic on names, comprehensions over literal lists,
+  names imported from modules inside ``root``); a value computed at run time (a call, ``os.environ``) is
+  listed as "computed at run time: not read", with its line, never guessed.
+  Torque-speed curve actuators (Isaac Lab ``DCMotorCfg`` and its network variants, ``RemotizedPDActuatorCfg``,
+  and config classes with ``Y1``/``Y2``/``X1``/``X2`` whose actuator reads them in its own effort clip) give
+  three numbers, each on its own row: peak torque (``peak``, against the model's effort), continuous clip
+  (effort) and no-load speed (velocity). ``FORMULAS`` says the curve assumed. Any other actuator class with
+  its own clip is listed as "curve not read" with its line.
+* Limits recorded in the user's own simulator (``record_limits`` writes the JSON): one column, ``--recorded``.
 * YAML (needs ``pip install 'robocad-check[yaml]'``): the same names as keys; a mapping of joint name or
   regular expression to number; or a group with ``joint_names_expr`` / ``joint_names`` and a number.
 
@@ -43,7 +51,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from robocad_check import default_pose, isaac_cfg, locate
+from robocad_check import default_pose, isaac_cfg, locate, pyread
 from robocad_check._vendor import mjcf_reader
 
 TOLERANCE = 0.005  # relative: configs round to a few digits
@@ -51,9 +59,10 @@ QUANTITIES = ("effort", "velocity")
 UNITS = {"effort": "N m (N for a slide joint)", "velocity": "rad/s (m/s for a slide joint)"}
 MODEL_SUFFIXES = (".urdf", ".xml", ".mjcf")
 YAML_SUFFIXES = (".yaml", ".yml")
-ISAAC_FIELDS = {
-    "effort_limit": "effort", "effort_limit_sim": "effort", "joint_effort_limit": "effort",
-    "velocity_limit": "velocity", "velocity_limit_sim": "velocity", "joint_velocity_limit": "velocity",
+ISAAC_FIELDS = {  # Isaac Lab before and after the actuator_* / joint_* renames
+    "effort_limit": "effort", "actuator_effort_limit": "effort", "effort_limit_sim": "effort", "joint_effort_limit": "effort",
+    "velocity_limit": "velocity", "actuator_velocity_limit": "velocity", "velocity_limit_sim": "velocity",
+    "joint_velocity_limit": "velocity",
 }
 REGEX_CHARS = set(".*+?[](){}|^$\\")
 
@@ -71,6 +80,9 @@ class Entry:
     field: str
     line: int
     group: str = ""  # Python: the top-level statement it sits in (one robot config per group)
+    role: str = ""  # a curve actuator's number: "peak", "continuous" or "no_load" (see ROLES)
+    origin: str = ""  # "file:line" when the value sits in another file (a class default reached by an import)
+    info: bool = False  # shown, never counted: a DC motor's peak (saturation_effort), above its clip by design
 
 
 @dataclass
@@ -84,6 +96,8 @@ class Side:
     where: dict = field(default_factory=dict)  # model files: (joint, quantity) -> how the value was read
     source: str = ""  # the file as shown, without [group]
     group: str = ""  # Python: the top-level config the values sit in ("" when not one statement)
+    curves: list[dict] = field(default_factory=list)  # Python: each torque-speed curve actuator read
+    note_groups: dict = field(default_factory=dict)  # Python: note -> the config (group) it belongs to
 
 
 def quantity_of(name: str) -> str | None:
@@ -210,33 +224,113 @@ def _target_name(node: ast.AST) -> str | None:
     return None
 
 
-def _constants(tree: ast.AST) -> dict[str, float | None]:
-    """Name -> number for simple ``NAME = number`` assignments; None when assigned two different values."""
-    out: dict[str, float | None] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            value = default_pose.number(node.value)
-            if value is None:
-                continue
-            name = node.targets[0].id
-            out[name] = value if name not in out or out[name] == value else None
-    return out
-
-
 def _strings(node: ast.AST) -> list[str] | None:
     if isinstance(node, (ast.List, ast.Tuple)) and all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in node.elts):
         return [e.value for e in node.elts]
     return None
 
 
-def read_python(path: Path, shown: str) -> Side:
+# ------------------------------------------------------------------------------------------------
+# Torque-speed curves
+
+CURVE_FIELDS = {"saturation_effort", "Y1", "Y2", "X1", "X2", "joint_parameter_lookup"}
+UNBOUNDED = 1e8  # a curve parameter this large (the 1e9 class defaults) states no limit
+ROLES = {"peak": "peak torque", "continuous": "continuous clip", "no_load": "no-load speed",
+         "unused": "not used by this curve's clip"}
+# Isaac Lab actuator configs by class name: the curve each applies (None: no curve, a plain clip).
+KNOWN_ACTUATORS = {
+    "ActuatorBaseCfg": None, "ImplicitActuatorCfg": None, "DelayedImplicitActuatorCfg": None,
+    "IdealPDActuatorCfg": None, "DelayedPDActuatorCfg": None,
+    "DCMotorCfg": "dc_motor", "ActuatorNetMLPCfg": "dc_motor", "ActuatorNetLSTMCfg": "dc_motor",
+    "RemotizedPDActuatorCfg": "angle_table",
+    "BamActuatorCfg": "unknown",
+}
+FORMULAS = {
+    "dc_motor": ("tau_max(v) = min(saturation_effort * (1 - v / velocity_limit), effort_limit); "
+                 "tau_min(v) = max(saturation_effort * (-1 - v / velocity_limit), -effort_limit) "
+                 "(Isaac Lab DCMotor; peak = saturation_effort, continuous clip = effort_limit, no-load speed = velocity_limit)"),
+    "y1_x2": ("|tau| <= Y1 (Y2 when the torque opposes the motion) while |v| < X1, then falling linearly to 0 at |v| = X2 "
+              "(the Y1/Y2/X1/X2 torque-speed curve of unitree_rl_lab's UnitreeActuator, assumed because the class reads "
+              "cfg.Y1 and cfg.X2 in its own effort clip; peak = Y1, no-load speed = X2; no separate continuous clip: Y1 is "
+              "the clip up to X1, and effort_limit is not used by this clip)"),
+    "angle_table": ("|tau| <= interp(q, joint_parameter_lookup[:, 0], joint_parameter_lookup[:, 2]) "
+                    "(Isaac Lab RemotizedPDActuator; peak = the largest |torque| in the table; it states no no-load speed)"),
+}
+
+
+def _base_name(node: ast.AST) -> str:
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value.rsplit(":", 1)[-1].rsplit(".", 1)[-1]
+    return ""
+
+
+def _describe(reader: pyread.Reader, module: pyread.Module, call: ast.Call) -> dict:
+    """The actuator class a config call builds: its curve kind and the fields its classes set.
+    kind: None (no curve), "dc_motor", "y1_x2", "angle_table", or "unknown" (with ``why``)."""
+    name = _call_name(call)
+    original = (module.imports.get(name) or (None, None, None))[2] or name
+    chain, terminal = reader.chain(module, name, stop=frozenset(KNOWN_ACTUATORS))
+    fields: dict[str, tuple] = {}
+    for owner_module, cls in chain:
+        for statement in cls.body:
+            if isinstance(statement, ast.Assign) and len(statement.targets) == 1 and isinstance(statement.targets[0], ast.Name):
+                fields.setdefault(statement.targets[0].id, (statement.value, owner_module, statement.lineno, cls.name))
+            elif isinstance(statement, ast.AnnAssign) and isinstance(statement.target, ast.Name) and statement.value is not None:
+                fields.setdefault(statement.target.id, (statement.value, owner_module, statement.lineno, cls.name))
+    info = {"class": name, "kind": None, "why": "", "fields": fields, "chain": chain,
+            "class_where": f"{chain[0][0].rel}:{chain[0][1].lineno}" if chain else ""}
+    if not chain:
+        if original in KNOWN_ACTUATORS:
+            info["kind"] = KNOWN_ACTUATORS[original]
+            if info["kind"] == "unknown":
+                info["why"] = f"curve not read: {name} is a motor model whose torque-speed curve the reader does not read"
+            return info
+        source = reader.imported_from(module, name)
+        hint = (f"; it is imported from {source}" + ("; pass --root to follow imports" if reader.root is None else ", not found in --root")
+                if source else "")
+        info.update(kind="unknown", why=f"curve not read: {name} is not an actuator class the reader knows{hint}")
+        return info
+    base_kind = KNOWN_ACTUATORS.get(terminal, "unknown")
+    if "class_type" in fields:
+        value, owner_module, line, owner = fields["class_type"]
+        actuator = _base_name(value)
+        act_chain, _ = reader.chain(owner_module, actuator)
+        methods = {fn.name for _, cls in act_chain for fn in cls.body if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))}
+        reads = {n.attr for _, cls in act_chain for n in ast.walk(cls) if isinstance(n, ast.Attribute)}
+        if not act_chain:
+            info.update(kind="unknown", why=f"curve not read: {name} sets class_type = {actuator} ({owner_module.rel}:{line}), "
+                                            "an actuator class not found in the repository")
+        elif not methods & {"_clip_effort", "compute"}:
+            info["kind"] = base_kind
+        elif "_clip_effort" in methods and {"Y1", "X2"} <= set(fields) and {"Y1", "X2"} <= reads:
+            info["kind"] = "y1_x2"
+        else:
+            act_module, act_cls = act_chain[0]
+            info.update(kind="unknown", why=f"curve not read: {name} uses actuator class {actuator} ({act_module.rel}:{act_cls.lineno}), "
+                                            "whose effort clip the reader does not know")
+        return info
+    info["kind"] = base_kind
+    if base_kind == "unknown":
+        info["why"] = f"curve not read: {name}'s base class {terminal or '(none)'} is not an actuator class the reader knows"
+    return info
+
+
+# ------------------------------------------------------------------------------------------------
+# Python configs
+
+def read_python(path: Path, shown: str, reader: pyread.Reader | None = None) -> list[Side]:
     source = path.read_text(encoding="utf-8")
     try:
         tree = ast.parse(source)
     except SyntaxError as exc:
         raise UsageError(f"cannot parse {shown}: {exc}") from exc
+    reader = reader or pyread.Reader(None)
+    module = reader.module(path, tree)
     side = Side(file=shown, kind="python", source=shown)
-    constants = _constants(tree)
     group_of: dict[int, str] = {}
     for statement in getattr(tree, "body", []):
         # A top-level statement that holds a whole robot config (a class, an ArticulationCfg, an
@@ -258,108 +352,216 @@ def read_python(path: Path, shown: str) -> Side:
         for inner in ast.walk(statement):
             group_of[id(inner)] = label
 
-    def value(node: ast.AST) -> float | None:
-        found = default_pose.number(node)
-        if found is None and isinstance(node, ast.Name):
-            found = constants.get(node.id)
-        return found
-
-    def text(node: ast.AST) -> str:
+    def text(node: ast.AST, owner: pyread.Module | None = None) -> str:
+        if owner is not None and owner is not module:
+            return ast.unparse(node)[:80]
         return (ast.get_source_segment(source, node) or "?").replace("\n", " ")[:80]
 
-    def from_dict(node: ast.Dict, quantity: str, name: str, patterns: list[str] | None = None) -> None:
-        for key, item in zip(node.keys, node.values):
-            if not (isinstance(key, ast.Constant) and isinstance(key.value, str)):
-                continue
-            number = value(item)
-            if number is None:
-                side.not_read.append({"field": name, "line": item.lineno, "text": text(item), "patterns": [key.value],
-                                      "group": group_of.get(id(item), "")})
-            else:
-                side.entries.append(Entry(quantity, key.value, _is_regex(key.value), abs(number), name, key.lineno,
-                                          group_of.get(id(key), "")))
+    def unread(name: str, node: ast.AST, folded, patterns, group: str, owner: pyread.Module | None = None, **extra) -> None:
+        item = {"field": name, "line": node.lineno, "text": text(node, owner), "patterns": patterns or [], "group": group}
+        if isinstance(folded, pyread.NotRead):
+            item["why"] = folded.why
+        if owner is not None and owner is not module:
+            item["where"] = f"{owner.rel}:{node.lineno}"
+        item.update(extra)
+        side.not_read.append(item)
+
+    def add(node: ast.AST, quantity: str, name: str, patterns: list[str] | None, group: str, *, role: str = "",
+            owner: pyread.Module | None = None, label: str | None = None):
+        """Read one limit value (a number for every pattern, or a dict of patterns); the folded value back."""
+        owner = owner or module
+        folded = reader.fold(owner, node)
+        origin = owner is not module
+
+        def where(line: int) -> str:
+            return f"{owner.rel}:{line}" if origin else ""
+
+        if isinstance(folded, dict):
+            key_lines = ({k.value: k.lineno for k in node.keys if isinstance(k, ast.Constant) and isinstance(k.value, str)}
+                         if isinstance(node, ast.Dict) else {})
+            for key, item in folded.items():
+                line = key_lines.get(key, node.lineno)
+                if isinstance(item, float):
+                    side.entries.append(Entry(quantity, key, _is_regex(key), abs(item), label or name, line, group, role, where(line)))
+                elif not isinstance(item, pyread.Unset):
+                    unread(name, node, item, [key], group, owner)
+            return folded
+        if isinstance(folded, float) and patterns is not None:
+            for pattern in patterns:
+                side.entries.append(Entry(quantity, pattern, _is_regex(pattern), abs(folded), label or name, node.lineno, group, role,
+                                          where(node.lineno)))
+            return folded
+        if isinstance(folded, pyread.Unset):
+            return folded
+        unread(name, node, folded, patterns, group, owner)
+        return folded
 
     used: set[int] = set()
+    actuator_classes: set[int] = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and _call_name(node).endswith("Cfg") and any(kw.arg == "joint_names_expr" for kw in node.keywords):
-            keywords = {kw.arg: kw for kw in node.keywords if kw.arg}
-            patterns = _strings(keywords["joint_names_expr"].value) if "joint_names_expr" in keywords else None
-            for name, quantity in ISAAC_FIELDS.items():
-                if name not in keywords:
-                    continue
-                kw = keywords[name]
+        if not (isinstance(node, ast.Call) and any(kw.arg == "joint_names_expr" for kw in node.keywords)):
+            continue
+        keywords = {kw.arg: kw for kw in node.keywords if kw.arg}
+        patterns = pyread.strings(reader.fold(module, keywords["joint_names_expr"].value))
+        group = group_of.get(id(node), "")
+        info = _describe(reader, module, node)
+        actuator_classes |= {id(cls) for _, cls in info["chain"]}
+        kind = info["kind"]
+        fields = {name: (value, owner, line, f"{name} ({cls} default)") for name, (value, owner, line, cls) in info["fields"].items()}
+        for name, kw in keywords.items():
+            fields[name] = (kw.value, module, kw.value.lineno, name)
+            if name in ISAAC_FIELDS or name in CURVE_FIELDS:
                 used.add(id(kw))
-                if isinstance(kw.value, ast.Constant) and kw.value.value is None:
-                    continue  # None: Isaac Lab takes the value from the asset
-                if isinstance(kw.value, ast.Dict):
-                    from_dict(kw.value, quantity, name)
-                    continue
-                number = value(kw.value)
-                if number is None or patterns is None:
-                    side.not_read.append({"field": name, "line": kw.value.lineno, "text": text(kw.value), "patterns": patterns or [],
-                                          "group": group_of.get(id(kw), "")})
-                    continue
-                for pattern in patterns:
-                    side.entries.append(Entry(quantity, pattern, _is_regex(pattern), abs(number), name, kw.value.lineno,
-                                              group_of.get(id(kw), "")))
+        if kind == "unknown":
+            side.not_read.append({"field": info["class"], "line": node.lineno, "text": info["class"], "patterns": patterns or [],
+                                  "why": info["why"], "group": group})
+        for name, quantity in ISAAC_FIELDS.items():
+            if name not in fields:
+                continue
+            value, owner, _, label = fields[name]
+            role = ""
+            if kind == "dc_motor" and name in ("effort_limit", "actuator_effort_limit"):
+                role = "continuous"
+            elif kind == "y1_x2" and name in ("effort_limit", "actuator_effort_limit"):
+                role = "unused"
+            elif kind == "dc_motor" and name in ("velocity_limit", "actuator_velocity_limit"):
+                role = "no_load"
+            add(value, quantity, name, patterns, group, role=role, owner=owner, label=label)
+        if kind not in ("dc_motor", "y1_x2", "angle_table"):
+            continue
+
+        def number(name: str) -> dict:
+            if name not in fields:
+                return {"value": None, "where": "", "note": "not set"}
+            value, owner, line, _ = fields[name]
+            folded = reader.fold(owner, value)
+            where = f"{owner.rel if owner is not module else shown}:{line}"
+            if isinstance(folded, float):
+                if abs(folded) >= UNBOUNDED:
+                    return {"value": None, "where": where, "note": f"unbounded ({name} = {folded:g})"}
+                return {"value": abs(folded), "where": where, "note": ""}
+            if isinstance(folded, pyread.Unset):
+                return {"value": None, "where": where, "note": f"not set ({folded.what})"}
+            if isinstance(folded, (dict, list)):
+                return {"value": None, "where": where, "note": "per joint (see the rows)" if isinstance(folded, dict) else "a table"}
+            return {"value": None, "where": where, "note": getattr(folded, "why", "not read")}
+
+        def curve_value(name: str, quantity: str, role: str, info: bool = False) -> None:
+            if name not in fields:
+                return
+            value, owner, _, label = fields[name]
+            folded = reader.fold(owner, value)
+            if isinstance(folded, float) and abs(folded) >= UNBOUNDED:
+                return  # unbounded: stated in the curve's numbers, not compared
+            before = len(side.entries)
+            add(value, quantity, name, patterns, group, role=role, owner=owner, label=label)
+            for entry in side.entries[before:]:
+                entry.info = info
+
+        if kind == "dc_motor":
+            numbers = {n: number(n) for n in ("saturation_effort", "effort_limit", "velocity_limit")}
+            if "actuator_effort_limit" in fields:
+                numbers["effort_limit"] = number("actuator_effort_limit")
+            if "actuator_velocity_limit" in fields:
+                numbers["velocity_limit"] = number("actuator_velocity_limit")
+            curve_value("saturation_effort", "peak", "peak", info=True)  # above the clip by design: shown, not counted
+        elif kind == "y1_x2":
+            numbers = {n: number(n) for n in ("Y1", "Y2", "X1", "X2", "effort_limit")}
+            curve_value("Y1", "peak", "peak")
+            curve_value("X2", "velocity", "no_load")
+        else:
+            numbers = {"joint_parameter_lookup": number("joint_parameter_lookup")}
+            if "joint_parameter_lookup" in fields:
+                value, owner, line, label = fields["joint_parameter_lookup"]
+                table = reader.fold(owner, value)
+                rows = table if isinstance(table, list) else None
+                torques = ([row[2] for row in rows if isinstance(row, list) and len(row) == 3 and isinstance(row[2], float)]
+                           if rows else [])
+                if rows and len(torques) == len(rows) and patterns is not None:
+                    peak = max(abs(t) for t in torques)
+                    numbers["joint_parameter_lookup"] = {"value": peak, "where": f"{owner.rel if owner is not module else shown}:{line}",
+                                                         "note": f"largest |torque| of {len(rows)} rows"}
+                    for pattern in patterns:
+                        side.entries.append(Entry("peak", pattern, _is_regex(pattern), peak, f"{label} (largest |torque|)", value.lineno,
+                                                  group, "peak", f"{owner.rel}:{value.lineno}" if owner is not module else ""))
+                elif not isinstance(table, pyread.Unset):
+                    unread("joint_parameter_lookup", value, table if isinstance(table, pyread.NotRead) else pyread.NotRead(
+                        "a table the reader cannot read as rows of (angle, ratio, torque)"), patterns, group, owner)
+        continuous = numbers.get("effort_limit")
+        if kind == "dc_motor" and continuous and continuous["value"] is None and continuous["note"].startswith("not set"):
+            note = (f"{info['class']} ({shown}:{node.lineno}) sets no effort_limit: Isaac Lab then uses the robot file's "
+                    "effort limit as the continuous clip, so there is nothing of the config's own to compare.")
+            side.notes.append(note)
+            side.note_groups[note] = group
+        side.curves.append({"class": info["class"], "kind": kind, "where": f"{shown}:{node.lineno}", "class_where": info["class_where"],
+                            "formula": FORMULAS[kind], "joints": patterns or [], "group": group, "numbers": numbers})
 
     for scope in ast.walk(tree):
         body = getattr(scope, "body", None)
-        if not isinstance(body, list):
+        if not isinstance(body, list) or id(scope) in actuator_classes:
             continue
         names_list = None
         for statement in body:
             if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
                 target = _target_name(statement.targets[0]) or ""
-                strings = _strings(statement.value)
+                strings = pyread.strings(reader.fold(module, statement.value))
                 if strings is not None and "name" in target.lower() and any(w in target.lower() for w in ("joint", "dof", "motor")):
                     names_list = strings
         for statement in body:
             if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
-                target, node = _target_name(statement.targets[0]), statement.value
+                target_node, node = statement.targets[0], statement.value
             elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
-                target, node = _target_name(statement.target), statement.value
+                target_node, node = statement.target, statement.value
             else:
+                continue
+            target = _target_name(target_node)
+            if isinstance(target_node, ast.Attribute) and target in CURVE_FIELDS:
+                unread(target, node, pyread.NotRead("set after the actuator is built: which actuator it changes is not read"),
+                       [], group_of.get(id(node), ""))
                 continue
             quantity = quantity_of(target or "")
             if quantity is None:
                 continue
-            if isinstance(node, ast.Dict):
-                from_dict(node, quantity, target)
-            elif isinstance(node, (ast.List, ast.Tuple)):
-                numbers = [value(e) for e in node.elts]
+            group = group_of.get(id(node), "")
+            folded = reader.fold(module, node)
+            if isinstance(folded, dict):
+                add(node, quantity, target, None, group)
+            elif isinstance(folded, list):
+                numbers = [v if isinstance(v, float) else None for v in folded]
                 if names_list is not None and len(names_list) == len(numbers) and None not in numbers:
                     for joint, number in zip(names_list, numbers):
-                        side.entries.append(Entry(quantity, joint, False, abs(number), target, node.lineno, group_of.get(id(node), "")))
+                        side.entries.append(Entry(quantity, joint, False, abs(number), target, node.lineno, group))
                 else:
-                    side.not_read.append({"field": target, "line": node.lineno, "text": text(node), "patterns": [],
-                                          "why": "a list not paired with a joint_names list of the same length", "group": group_of.get(id(node), ""),
-                                          "values": numbers})
+                    unread(target, node, None, [], group, why="a list not paired with a joint_names list of the same length",
+                           values=numbers)
+            elif isinstance(folded, pyread.Runtime):
+                unread(target, node, folded, [], group)
             elif not (target or "").lower().startswith("soft_"):  # legged_gym soft_* limits are fractions
-                side.not_read.append({"field": target, "line": node.lineno, "text": text(node), "patterns": [],
-                                      "why": "a single value not tied to joints", "group": group_of.get(id(node), "")})
+                unread(target, node, None, [], group, why="a single value not tied to joints")
     for node in ast.walk(tree):  # keywords outside actuator configs: torque_limits={...}, replace(cfg, dof_effort_limit_list=[...])
         if not isinstance(node, ast.Call):
             continue
-        names_kw = next((_strings(k.value) for k in node.keywords if k.arg and "name" in k.arg.lower()
-                         and any(w in k.arg.lower() for w in ("joint", "dof", "motor")) and _strings(k.value) is not None), None)
+        names_kw = next((pyread.strings(reader.fold(module, k.value)) for k in node.keywords if k.arg and "name" in k.arg.lower()
+                         and any(w in k.arg.lower() for w in ("joint", "dof", "motor"))
+                         and pyread.strings(reader.fold(module, k.value)) is not None), None)
         for kw in node.keywords:
             if not kw.arg or id(kw) in used:
                 continue
             quantity = quantity_of(kw.arg)
             if quantity is None:
                 continue
-            if isinstance(kw.value, ast.Dict):
-                from_dict(kw.value, quantity, kw.arg)
-            elif isinstance(kw.value, (ast.List, ast.Tuple)):
-                numbers = [value(e) for e in kw.value.elts]
+            group = group_of.get(id(kw), "")
+            folded = reader.fold(module, kw.value)
+            if isinstance(folded, dict):
+                add(kw.value, quantity, kw.arg, None, group)
+            elif isinstance(folded, list):
+                numbers = [v if isinstance(v, float) else None for v in folded]
                 if names_kw is not None and len(names_kw) == len(numbers) and None not in numbers:
                     for joint, number in zip(names_kw, numbers):
-                        side.entries.append(Entry(quantity, joint, False, abs(number), kw.arg, kw.value.lineno, group_of.get(id(kw), "")))
+                        side.entries.append(Entry(quantity, joint, False, abs(number), kw.arg, kw.value.lineno, group))
                 else:
-                    side.not_read.append({"field": kw.arg, "line": kw.value.lineno, "text": text(kw.value), "patterns": [],
-                                          "why": "a list not paired with a joint_names list of the same length", "group": group_of.get(id(kw), ""),
-                                          "values": numbers})
+                    unread(kw.arg, kw.value, None, [], group, why="a list not paired with a joint_names list of the same length",
+                           values=numbers)
     return _split(side)
 
 
@@ -372,13 +574,16 @@ def _split(side: Side) -> list[Side]:
         return [side]
     out = []
     for group in groups:
-        part = Side(file=f"{side.file} [{group}]", kind=side.kind, source=side.source, notes=list(side.notes), group=group)
+        part = Side(file=f"{side.file} [{group}]", kind=side.kind, source=side.source, group=group,
+                    notes=[n for n in side.notes if side.note_groups.get(n, group) == group])
         part.entries = [e for e in side.entries if e.group == group]
         part.not_read = [item for item in side.not_read if item.get("group", "") == group]
+        part.curves = [c for c in side.curves if c.get("group", "") == group]
         out.append(part)
     stray = [item for item in side.not_read if item.get("group", "") not in groups]
     if stray:
         out[0].not_read += stray
+    out[0].curves += [c for c in side.curves if c.get("group", "") not in groups]
     return out
 
 
@@ -458,20 +663,67 @@ def read_yaml(path: Path, shown: str) -> Side:
     return [side]
 
 
-def read_config(path: Path, shown: str) -> list[Side]:
+def read_config(path: Path, shown: str, reader: pyread.Reader | None = None) -> list[Side]:
     """One side per config in the file (a Python file with several robot configs gives several)."""
     suffix = path.suffix.lower()
     if suffix in MODEL_SUFFIXES:
         return [read_model(path, shown)]
     if suffix == ".py":
-        return read_python(path, shown)
+        return read_python(path, shown, reader)
     if suffix in YAML_SUFFIXES:
         return read_yaml(path, shown)
     raise UsageError(f"{shown}: a config must be .py, .yaml / .yml, .urdf or an MJCF .xml")
 
 
 # ------------------------------------------------------------------------------------------------
+# Limits recorded in the user's own simulator (python -m robocad_check.record_limits)
+
+def read_recorded(path: Path, shown: str) -> Side:
+    """``{"joint_names": [...], "effort": [...] | null, "velocity": [...] | null, "source": "..."}``."""
+    import json
+
+    text = path.read_text(encoding="utf-8-sig")
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise UsageError(f"cannot parse {shown}: {exc}") from exc
+    names = data.get("joint_names") if isinstance(data, dict) else None
+    if not (isinstance(names, list) and all(isinstance(n, str) for n in names)):
+        raise UsageError(f"{shown}: expected joint_names and effort and/or velocity (python -m robocad_check.record_limits writes it)")
+    side = Side(file=f"{shown} (recorded)", kind="recorded", source=shown)
+    lines = text.splitlines()
+
+    def line_of(name: str) -> int:
+        needle = json.dumps(name)
+        return next((i for i, line in enumerate(lines, 1) if needle in line), 1)
+
+    found = False
+    for quantity in QUANTITIES:
+        values = data.get(quantity)
+        if values is None:
+            continue
+        if not (isinstance(values, list) and len(values) == len(names)):
+            raise UsageError(f"{shown}: {quantity} must be a list with one value per joint name ({len(names)})")
+        found = True
+        for name, value in zip(names, values):
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and abs(value) < UNBOUNDED:
+                side.entries.append(Entry(quantity, name, False, abs(float(value)), f"recorded {quantity}", line_of(name)))
+            else:
+                side.not_read.append({"field": f"recorded {quantity}", "line": line_of(name), "text": repr(value)[:80],
+                                      "patterns": [name], "why": "unlimited (inf, null or 1e8 and above): not compared"})
+    if not found:
+        raise UsageError(f"{shown} has no effort or velocity values")
+    where = data.get("source") or "the user's simulator"
+    side.notes.append(f"Recorded from {where} ({shown}); the simulator's values as loaded, not a config file.")
+    return side
+
+
+# ------------------------------------------------------------------------------------------------
 # The comparison
+
+ROWS = ("effort", "velocity", "peak")  # "peak": a curve's peak torque, compared with the robot file's effort
+MODEL_QUANTITY = {"effort": "effort", "velocity": "velocity", "peak": "effort"}
+
 
 def _model_value(side: Side, joint: str, quantity: str) -> float | None:
     for entry in side.entries:
@@ -507,54 +759,76 @@ def _pair_in_model_order(side: Side, model: Side) -> None:
     side.not_read[:] = kept
 
 
-def check(model_path: Path, config_paths: list[Path], *, names: list[str] | None = None) -> dict:
-    """The per-joint table. ``names``: how to show each file (model first); default: the file names."""
+def check(model_path: Path, config_paths: list[Path], *, names: list[str] | None = None, root: Path | None = None,
+          recorded: list[Path] | None = None) -> dict:
+    """The per-joint table. ``names``: how to show each file (model first); default: the file names.
+    ``root``: the repository a Python config's imports are followed in (None: not followed).
+    ``recorded``: JSON files of limits recorded in the user's own simulator."""
     paths = [Path(model_path), *map(Path, config_paths)]
     shown = names or [p.name for p in paths]
-    for path, label in zip(paths, shown):
+    recorded = [Path(p) for p in recorded or []]
+    for path, label in [*zip(paths, shown), *((p, p.name) for p in recorded)]:
         if not path.is_file():
             raise UsageError(f"{label} is not a file")
     model = read_model(paths[0], shown[0])
-    sides = [side for path, label in zip(paths[1:], shown[1:]) for side in read_config(path, label)]
+    reader = pyread.Reader(root)
+    sides = [side for path, label in zip(paths[1:], shown[1:]) for side in read_config(path, label, reader)]
+    sides += [read_recorded(path, path.name) for path in recorded]
     result = {
-        "model": shown[0], "config_files": list(shown[1:]), "tolerance": TOLERANCE, "units": dict(UNITS), "notes": list(model.notes),
-        "columns": [], "joints": [], "counts": {"compared": 0, "differ": 0}, "exit_code": 0,
+        "model": shown[0], "config_files": list(shown[1:]), "recorded_files": [p.name for p in recorded], "tolerance": TOLERANCE,
+        "units": dict(UNITS), "notes": list(model.notes), "columns": [], "joints": [], "curves": [],
+        "counts": {"compared": 0, "differ": 0}, "exit_code": 0,
     }
     rows: dict[tuple[str, str], dict] = {}
     for joint in model.joints:
-        for quantity in QUANTITIES:
+        for quantity in ROWS:
             rows[(joint, quantity)] = {"joint": joint, "quantity": quantity, "values": []}
     for side in sides:
         _pair_in_model_order(side, model)
         column = {"file": side.file, "source": side.source, "config": side.group, "kind": side.kind, "config_only": [], "model_only": {q: [] for q in QUANTITIES},
                   "ambiguous": [], "not_read": side.not_read, "notes": side.notes}
+        result["curves"] += [dict(curve, file=side.file) for curve in side.curves]
+        clips: dict[str, float] = {}  # joint -> this column's effort (continuous clip), filled before the peak row
         for entry in side.entries:
             if not any(_matches(entry, joint) for joint in model.joints) and entry.key not in column["config_only"]:
                 column["config_only"].append(entry.key)
         for joint in model.joints:
-            for quantity in QUANTITIES:
-                stated = _model_value(model, joint, quantity)
-                cell = {"file": side.file, "model": stated, "model_where": model.where.get((joint, quantity)),
-                        "config": None, "where": None, "field": None, "ratio": None, "differs": None}
+            for quantity in ROWS:
+                stated = _model_value(model, joint, MODEL_QUANTITY[quantity])
+                cell = {"file": side.file, "model": stated, "model_where": model.where.get((joint, MODEL_QUANTITY[quantity])),
+                        "config": None, "where": None, "field": None, "role": None, "ratio": None, "differs": None, "kind": "compare"}
                 hits = [e for e in side.entries if e.quantity == quantity and _matches(e, joint)]
+                if quantity == "peak" and hits and all(e.info for e in hits):
+                    clip = clips.get(joint)
+                    if clip is not None and len({e.value for e in hits}) == 1 and abs(hits[0].value - clip) <= TOLERANCE * max(clip, 1e-9):
+                        hits = []  # peak equals the clip: one row per joint, the clip's
+                    else:
+                        cell["kind"] = "info"
                 values = sorted({e.value for e in hits})
                 if len(values) > 1:
                     column["ambiguous"].append({"joint": joint, "quantity": quantity, "entries": [
-                        {"key": e.key, "value": e.value, "where": f"{side.source or side.file}:{e.line}"} for e in hits]})
+                        {"key": e.key, "value": e.value, "where": e.origin or f"{side.source or side.file}:{e.line}"} for e in hits]})
                 elif hits:
                     first = hits[0]
-                    cell.update(config=first.value, where=f"{side.source or side.file}:{first.line}", field=first.field)
-                    if stated is not None:
+                    cell.update(config=first.value, where=first.origin or f"{side.source or side.file}:{first.line}", field=first.field,
+                                role=ROLES.get(first.role))
+                    if quantity == "effort":
+                        clips[joint] = first.value
+                    if cell["kind"] == "info":
+                        cell["ratio"] = first.value / stated if stated else None  # shown, never counted
+                    elif stated is not None:
                         cell["ratio"] = first.value / stated if stated else None
                         cell["differs"] = abs(first.value / stated - 1.0) > TOLERANCE if stated else first.value != 0.0
                         result["counts"]["compared"] += 1
                         result["counts"]["differ"] += int(cell["differs"])
-                elif stated is not None and not any(_matches_any(item.get("patterns") or [], joint) for item in side.not_read):
+                elif (stated is not None and quantity in QUANTITIES
+                      and not any(_matches_any(item.get("patterns") or [], joint) for item in side.not_read)):
                     column["model_only"][quantity].append(joint)
                 rows[(joint, quantity)]["values"].append(cell)
         result["columns"].append(column)
     result["joints"] = [row for row in rows.values()
-                        if any(cell["model"] is not None or cell["config"] is not None for cell in row["values"])]
+                        if any(cell["config"] is not None or (cell["model"] is not None and row["quantity"] != "peak")
+                               for cell in row["values"])]
     result["exit_code"] = 1 if result["counts"]["differ"] else 0
     return result
 
@@ -567,6 +841,9 @@ def tag(result: dict, walk, model_path: Path, config_paths: list[Path]) -> dict:
 
     by_label = dict(zip(result["config_files"], config_paths))
     for column in result["columns"]:
+        if column["kind"] == "recorded":
+            column["training_path"] = "recorded in the simulator, not a file on the training path"
+            continue
         path = Path(by_label[column["source"]]).resolve()
         group = column.get("config") or ""
         if group and not group.startswith("line "):
@@ -583,7 +860,7 @@ def _matches_any(patterns: list[str], joint: str) -> bool:
 
 def differences(result: dict) -> list[dict]:
     return [
-        {"joint": row["joint"], "quantity": row["quantity"], "model": cell["model"], "config": cell["config"],
+        {"joint": row["joint"], "quantity": row["quantity"], "role": cell.get("role"), "model": cell["model"], "config": cell["config"],
          "ratio": cell["ratio"], "file": cell["file"], "where": cell["where"], "model_where": cell["model_where"]}
         for row in result["joints"] for cell in row["values"] if cell["differs"]
     ]
@@ -591,6 +868,13 @@ def differences(result: dict) -> list[dict]:
 
 def _num(value: float | None) -> str:
     return "not stated" if value is None else f"{value:.6g}"
+
+
+def _what(quantity: str, role: str | None) -> str:
+    """How a row's value is named: "effort", "velocity (no-load speed)", "peak torque (vs effort)"."""
+    if quantity == "peak":
+        return "peak torque (vs effort)"
+    return f"{quantity} ({role})" if role else quantity
 
 
 def summary(result: dict) -> str:
@@ -627,11 +911,22 @@ def lines(result: dict) -> list[str]:
                 if cell["config"] is not None:
                     unstated[(cell["file"], row["quantity"])] = unstated.get((cell["file"], row["quantity"]), 0) + 1
                 continue
-            mark = "differs" if cell["differs"] else ("same" if cell["differs"] is False else "-")
+            if row["quantity"] == "peak" and cell["config"] is None:
+                continue  # no curve in this column
+            mark = "info" if cell.get("kind") == "info" else ("differs" if cell["differs"] else ("same" if cell["differs"] is False else "-"))
             ratio = "" if cell["ratio"] is None else f"  ratio {cell['ratio']:.3f}"
-            where = f" ({cell['where']})" if cell["where"] else ""
-            out.append(f"  {mark:<8}{row['joint']} {row['quantity']}: {result['model']} {_num(cell['model'])}, "
+            field_text = f"{cell['field']}, " if cell.get("role") and cell.get("field") else ""
+            where = f" ({field_text}{cell['where']})" if cell["where"] else ""
+            out.append(f"  {mark:<8}{row['joint']} {_what(row['quantity'], cell.get('role'))}: {result['model']} {_num(cell['model'])}, "
                        f"{cell['file']} {_num(cell['config'])}{where}{ratio}")
+    if any(cell.get("kind") == "info" for row in result["joints"] for cell in row["values"]):
+        out.append("info rows: a DC motor's peak torque (saturation_effort) is shown, not counted: a peak above the clip is by design.")
+    for curve in result.get("curves", []):
+        numbers = ", ".join(f"{name} {_num(item['value'])}" + (f" ({item['note']})" if item.get("note") else "")
+                            for name, item in curve["numbers"].items())
+        cls = f", class at {curve['class_where']}" if curve.get("class_where") else ""
+        out.append(f"Curve ({curve['file']}): {curve['class']} at {curve['where']}{cls}, joints {', '.join(curve['joints']) or '?'}: {numbers}")
+        out.append(f"  read as {curve['formula']}")
     for (label, quantity), count in unstated.items():
         out.append(f"{label}: {count} {quantity} values not compared ({result['model']} states no {quantity} limit for those joints)")
     for column in result["columns"]:
@@ -646,7 +941,8 @@ def lines(result: dict) -> list[str]:
             out.append(f"Not compared, {item['joint']} {item['quantity']} is matched by keys with different values in {label}: {keys}")
         for item in column["not_read"]:
             why = item.get("why") or "not a number the check can read"
-            out.append(f"Not read: {label}:{item['line']} {item['field']} = {item['text']} ({why})")
+            where = item.get("where") or f"{column.get('source') or label}:{item['line']}"
+            out.append(f"Not read: {where} {item['field']} = {item['text']} ({why})")
         for note in column["notes"]:
             out.append(f"Note: {note}")
     out.append(f"exit {result['exit_code']}")
@@ -667,7 +963,8 @@ def row(result: dict) -> dict:
     files = ", ".join(c["file"] for c in result["columns"])
     counts = result["counts"]
     if diffs:
-        shown = "; ".join(f"{d['joint']} {d['quantity']} {_num(d['model'])} here vs {_num(d['config'])} ({d['where']})" for d in diffs[:6])
+        shown = "; ".join(f"{d['joint']} {_what(d['quantity'], d.get('role'))} {_num(d['model'])} here vs {_num(d['config'])} ({d['where']})"
+                          for d in diffs[:6])
         more = f"; and {len(diffs) - 6} more" if len(diffs) > 6 else ""
         status = "warn"
         explanation = (f"Joint limits differ from {files} on {len(diffs)} of {counts['compared']} values compared: {shown}{more}. "
@@ -690,6 +987,7 @@ def row(result: dict) -> dict:
             "config_only": {c["file"]: c["config_only"] for c in result["columns"] if c["config_only"]},
             "ambiguous": [dict(item, file=c["file"]) for c in result["columns"] for item in c["ambiguous"]],
             "not_read": [dict(item, file=c["file"]) for c in result["columns"] for item in c["not_read"]],
+            "curves": result.get("curves", []),
         },
         "threshold": dict(ROW_RULE),
         "explanation": explanation,

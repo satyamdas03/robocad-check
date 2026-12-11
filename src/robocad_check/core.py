@@ -70,6 +70,21 @@ def _skipped_dir(path: Path, root: Path) -> bool:
     return any(part in SKIP_DIRS for part in parts[:-1])
 
 
+def _glob(pattern: str, root: Path) -> list[Path]:
+    """``root.glob(pattern)``; an absolute pattern (which pathlib refuses) is made relative to the root,
+    and one outside the root matches nothing, as the rest of the run only reads files under it."""
+    if not Path(pattern).is_absolute():
+        return list(root.glob(pattern))
+    try:
+        relative = Path(pattern).relative_to(root.resolve())
+    except ValueError:
+        try:
+            relative = Path(pattern).relative_to(root)
+        except ValueError:
+            return []
+    return list(root.glob(relative.as_posix())) if str(relative) not in ("", ".") else []
+
+
 def collect(inputs: list[str], root: Path, excludes: list[str]) -> list[Path]:
     """Files named directly, folders searched with the default patterns, globs relative to root."""
     found: list[Path] = []
@@ -81,7 +96,7 @@ def collect(inputs: list[str], root: Path, excludes: list[str]) -> list[Path]:
             for pattern in DEFAULT_PATTERNS:
                 found += [p for p in candidate.glob(pattern) if p.is_file() and not _skipped_dir(p, root)]
         else:
-            found += [p for p in root.glob(item) if p.is_file() and not _skipped_dir(p, root)]
+            found += [p for p in _glob(item, root) if p.is_file() and not _skipped_dir(p, root)]
     out, seen = [], set()
     for path in sorted(found, key=lambda p: rel(p, root)):
         key = rel(path, root)
@@ -213,7 +228,7 @@ def _limits_row(path: Path, root: Path, configs: list[Path], fmt: str) -> dict:
     from robocad_check import limits
 
     try:
-        result = limits.check(path, configs, names=[rel(path, root), *(rel(c, root) for c in configs)])
+        result = limits.check(path, configs, names=[rel(path, root), *(rel(c, root) for c in configs)], root=root)
         row = limits.row(result)
     except Exception as exc:  # an unreadable config is said in the row, not raised
         row = {"id": "config_limits", "status": "info", "measured": {"configs": [rel(c, root) for c in configs]},

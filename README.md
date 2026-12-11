@@ -179,16 +179,68 @@ A target list with no joint names is paired with `--order FILE` (one joint name 
 robocad-check limits go2.urdf go2_cfg.py                  # URDF effort/velocity vs Isaac Lab actuator configs
 robocad-check limits rpl.xml train.yaml robot_cfg.py      # MJCF vs two configs, one table
 robocad-check --limits-config cfg/go2_cfg.py              # the same as a config_limits row in every report
+robocad-check limits go2.urdf --recorded limits_recorded.json   # what your simulator actually loaded
 ```
 
 Per joint and quantity (effort, velocity) it gives the robot file's value, each config's value with its file and line, and the ratio (config / model); values differ when the ratio is off 1 by more than 0.5%. It says where they differ, not which is right.
 
 - URDF: `<limit effort velocity>`.
 - MJCF, read with default classes as MuJoCo does: the smallest of the joint's `actuatorfrcrange`, an actuator's `forcerange` times `|gear|`, and, for a motor-type actuator (force = gain x control), `ctrlrange` times `|gear x gain|`. A position or velocity actuator's `ctrlrange` is a target, never read as a torque. MJCF states no velocity limit.
-- Python, read with `ast` and never run: Isaac Lab actuator configs (`joint_names_expr` with `effort_limit`, `effort_limit_sim`, `velocity_limit`, `velocity_limit_sim`; a number, a module constant, or a dict of regular expressions), dicts such as `torque_limits = {...}`, and lists paired with a `joint_names` list (or `dof_names`, `motor_names`), as assignments or as keywords (`replace(cfg, dof_effort_limit_list=[...])`). When one file holds several robot configs (an `ArticulationCfg`, an `X.actuators = {...}` set, a class), each is its own column, named `file.py [X]`.
+- Python, read with `ast` and never run: Isaac Lab actuator configs (`joint_names_expr` with `effort_limit`, `effort_limit_sim`, `velocity_limit`, `velocity_limit_sim`, or the newer `actuator_effort_limit`, `actuator_velocity_limit`, `joint_effort_limit`, `joint_velocity_limit`; a number, a constant expression, or a dict of regular expressions; a field the call leaves out is read from the config class and its base classes, followed through imports inside `--root`), dicts such as `torque_limits = {...}`, and lists paired with a `joint_names` list (or `dof_names`, `motor_names`), as assignments or as keywords (`replace(cfg, dof_effort_limit_list=[...])`). When one file holds several robot configs (an `ArticulationCfg`, an `X.actuators = {...}` set, a class), each is its own column, named `file.py [X]`.
 - A list with no joint names beside it (`motor_effort_limit_list: [...]`) is read in the model's joint order only when the model is MJCF (its document order is MuJoCo's; a URDF's need not be the simulator's) and the list has exactly one value per joint; the field and a note say so. Any other unnamed list is listed as not read.
 - YAML (`pip install 'robocad-check[yaml]'`): the same names as keys, a map of joint name or regular expression to number, or a group with `joint_names_expr`.
-- Not read: actuators described by a torque–speed curve (fields such as `Y1` / `X1`) and limits computed at run time. Such a config gives no value for those joints, and the joints are listed.
+- Constants are folded: module and class names assigned one value, arithmetic on them (`23.5 * GEAR`), `[x] * n`, list and dict comprehensions over a literal list or `range(n)`, `abs` / `min` / `max` / `round`, and names imported from modules inside `--root` (`limits` defaults `--root` to `.`; the main run uses its own `--root`). A name assigned two different values is not read.
+- Computed at run time, listed as "computed at run time: not read" with file and line, never zero and never the default written in the code: a call to any other function, `os.environ` / `os.getenv`, a file read.
+
+### Torque–speed curves
+
+A curve actuator has three numbers, and each is compared on its own row: the peak (stall) torque against the robot file's effort (row "peak torque (vs effort)"), the continuous clip against its effort (row "effort (continuous clip)"), and the no-load speed against its velocity (row "velocity (no-load speed)"). A DC motor's peak (`saturation_effort`) is above its clip by design, so its row is info: printed, and in the JSON with `"kind": "info"`, but never counted as a difference, never a warning and never part of the exit code; when it equals the clip, only the clip's row is shown. A `Y1` peak and a table peak are the clip itself and count. The curve the reader assumes is printed with each one:
+
+| Config class | Formula read | Peak | Continuous clip | No-load speed |
+|---|---|---|---|---|
+| `DCMotorCfg`, `ActuatorNetMLPCfg`, `ActuatorNetLSTMCfg` (Isaac Lab `DCMotor`) | `tau_max(v) = min(saturation_effort * (1 - v / velocity_limit), effort_limit)`, `tau_min(v) = max(saturation_effort * (-1 - v / velocity_limit), -effort_limit)` | `saturation_effort` | `effort_limit` | `velocity_limit` |
+| A config class with `Y1`, `Y2`, `X1`, `X2` whose actuator class reads `cfg.Y1` and `cfg.X2` in its own `_clip_effort` (the shape of unitree_rl_lab's `UnitreeActuator`) | `\|tau\| <= Y1` (`Y2` when the torque opposes the motion) while `\|v\| < X1`, then falling linearly to 0 at `\|v\| = X2` | `Y1` | none: `Y1` is the clip up to `X1`; `effort_limit`, if set, is not used by this clip | `X2` |
+| `RemotizedPDActuatorCfg` | `\|tau\| <= interp(q, table[:, 0], table[:, 2])` over `joint_parameter_lookup` | largest `\|torque\|` in the table | (the table) | none stated |
+
+The class is found by name in the config file or through imports inside `--root`, up its base classes; values in the call win over class defaults. A curve parameter of `1e9` or more (the usual "no limit" default) is shown as unbounded and not compared; `None` or `MISSING` is not set (a DC motor with no `effort_limit` uses the robot file's value, so there is nothing to compare). Any other actuator class, a config class whose `class_type` points at an actuator class with its own effort clip, an Isaac Lab motor model such as `BamActuatorCfg`, or a class the reader cannot find, is listed as "curve not read" with its file and line; no curve is guessed. A curve field set after the actuator is built (`CFG.actuators["legs"].saturation_effort = 40`) is listed as not read.
+
+### Limits recorded in your simulator (`--recorded`)
+
+When the limits are only known once the simulator has loaded the robot, record them in your own environment and compare the file. The helper only writes JSON; nothing of yours is imported by robocad-check. Isaac Lab, after the scene is built (`joint_effort_limits` and `joint_vel_limits` are the limits given to the solver, one row per environment):
+
+```python
+from robocad_check.record_limits import write
+
+robot = env.unwrapped.scene["robot"]
+effort, velocity = robot.data.joint_effort_limits, robot.data.joint_vel_limits
+write(robot.joint_names, "limits_recorded.json",
+      effort=getattr(effort, "torch", effort)[0].tolist(), velocity=getattr(velocity, "torch", velocity)[0].tolist(),
+      source="Isaac Lab ArticulationData")
+```
+
+MuJoCo, from the compiled model (an actuator's `forcerange` is in actuator units, so times `|gear|`; the smaller of that and the joint's `actuatorfrcrange`, as `limits` reads an MJCF):
+
+```python
+import mujoco
+from robocad_check.record_limits import write
+
+m = mujoco.MjModel.from_xml_path("robot.xml")
+names, effort = [], []
+for a in range(m.nu):
+    if m.actuator_trntype[a] != mujoco.mjtTrn.mjTRN_JOINT:
+        continue
+    j, bounds = m.actuator_trnid[a, 0], []
+    if m.actuator_forcelimited[a]:
+        bounds.append(max(abs(m.actuator_forcerange[a])) * abs(m.actuator_gear[a, 0]))
+    if m.jnt_actfrclimited[j]:  # the joint's own actuatorfrcrange, already in joint units
+        bounds.append(max(abs(m.jnt_actfrcrange[j])))
+    if bounds:
+        names.append(mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_JOINT, j))
+        effort.append(min(bounds))
+write(names, "limits_recorded.json", effort=effort, source="MuJoCo actuator_forcerange x |gear|")
+```
+
+Or `python -m robocad_check.record_limits --names FL_hip,FL_calf --effort 23.7,45.43 --out limits_recorded.json`. A 2-D array is accepted only when every environment's row is the same (randomized limits have no single answer); an unlimited joint (inf) is written as null and not compared. `robocad-check limits MODEL --recorded FILE` (repeatable, with or without configs) adds a `FILE (recorded)` column.
 
 A key with regular-expression characters is matched in full against the joint names, as Isaac Lab does; any other key must equal a name. A joint matched by keys with different values is named and not compared. Keys that match no joint, joints with no config value, and values the reader could not read (with file and line) are listed, never guessed. A difference exits 1. With `--limits-config` (inside `--root`, repeatable) each URDF and MJCF report gets a `config_limits` row: warn when a value differs, pass when all compared values agree, info when nothing could be compared; it is in the JSON and SARIF like any row.
 
