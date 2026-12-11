@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import inspect
+import io
 import sys
 import textwrap
 from pathlib import Path
@@ -460,7 +461,18 @@ def _limits_config_path(text: str, root: Path) -> tuple[Path | None, str]:
     return resolved, ""
 
 
+def _console_safe() -> None:
+    """A model file may hold any character (``upper="0。611"``) and reports quote it. A console that
+    cannot show a character (Windows cp1252) prints it as ``\\u3002`` instead of crashing."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="backslashreplace")
+        except (AttributeError, ValueError, io.UnsupportedOperation):
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _console_safe()
     raw = list(sys.argv[1:] if argv is None else argv)
     if raw and raw[0] in SUBCOMMANDS:
         return SUBCOMMANDS[raw[0]](raw[1:])

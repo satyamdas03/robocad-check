@@ -30,7 +30,7 @@ from pathlib import Path
 
 from defusedxml import ElementTree as ET
 
-from robocad_check import engine, locate, meshes, xmlstrict
+from robocad_check import engine, locate, meshes, numberscan, xmlstrict
 
 DEFAULT_PATTERNS = ("**/*.urdf", "**/*.xml", "**/*.mjcf", "**/*.xacro", "**/*.usd", "**/*.usda", "**/*.usdc", "**/*.usdz")
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".tox", ".mypy_cache", ".pytest_cache"}
@@ -480,6 +480,21 @@ def _skip_when_unparsed(rows: list[dict]) -> list[dict]:
     return out
 
 
+def _bad_number_report(v2, path: Path, root: Path, shown: str, fmt: str, found: list, source: str,
+                       extra_rows: list[dict], note: str, compare: Path | None) -> FileReport:
+    """A URDF with a value that is not a number (``upper="0。611"``) cannot be loaded, so it is reported
+    like a file that did not parse: a ``parse`` fail row naming each value, every other row skipped.
+    The engine gives the full row list for a file that does not parse; its parse row is replaced."""
+    parse = numberscan.parse_row(found)
+    template = v2.checks_expanded(path, "", compare_path=compare)
+    rows = [parse if row.get("id") == "parse" else row for row in template] + extra_rows
+    rows = _attach_lines(_skip_when_unparsed(_scrub(rows, root)), source, "urdf")
+    for row in rows:  # _attach_lines does not know the bad value's line; the scan does
+        if row.get("id") == "parse":
+            row["locations"] = parse["locations"]
+    return FileReport(shown, fmt, "checked", note, rows)
+
+
 def _check_urdf(path: Path, root: Path, mesh_roots: list[Path], shown: str, compare: Path | None = None) -> FileReport:
     v2 = engine.load()
     text = path.read_text(encoding="utf-8", errors="replace")
@@ -495,6 +510,10 @@ def _check_urdf(path: Path, root: Path, mesh_roots: list[Path], shown: str, comp
         if "xacro" in text and ("${" in text or "<xacro:" in text):
             note = "Contains xacro markup; checked as written, ${...} not expanded."
     info = meshes.measure(path, v2.extra, mesh_roots, root)
+    found = numberscan.scan(text)
+    if found:
+        extra = ([unsafe_row(info.rejected)] if info.rejected else []) + strict_rows([path], root, URDF_LOADER)
+        return _bad_number_report(v2, path, root, shown, "urdf", found, text, extra, note, compare)
     try:
         rows = v2.checks(
             path,
@@ -564,6 +583,14 @@ def _check_xacro(path: Path, root: Path, mesh_roots: list[Path], shown: str, com
     note = " ".join([XACRO_NOTE, *expanded.notes])
     info = meshes.measure(path, v2.extra, mesh_roots, root, text=expanded.urdf, drop_root=root.resolve(),
                           find_packages=expanded.packages)
+    found = numberscan.scan(expanded.urdf)
+    if found:
+        source = path.read_text(encoding="utf-8", errors="replace")
+        for bad in found:  # expansion may move lines: point at the value in the xacro the user edits
+            bad.line = next((number for number, line in enumerate(source.splitlines(), 1)
+                             if f'{bad.attribute}="{bad.value}"' in line), 1)
+        extra = [unsafe_row(info.rejected)] if info.rejected else []
+        return _bad_number_report(v2, path, root, shown, "xacro", found, source, extra, note, compare)
     try:
         rows = v2.checks_expanded(
             path,
