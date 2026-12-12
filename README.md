@@ -17,6 +17,42 @@ Every fail and warn row points at the `<link>`, `<joint>` or `<body>` it is abou
 
 Exit codes: `0` no blocking findings, `1` a row at or above `--fail-on` (default `fail`), `2` a file could not be checked, or bad usage.
 
+## Check every pull request: copy one file
+
+Save this as `.github/workflows/robot-ci.yml` in your robot repository. Every pull request that touches a URDF, MJCF or USD file, or a mesh, is checked; findings show on the changed line and in one pull request comment.
+
+```yaml
+name: Robot model check
+on:
+  pull_request:
+    paths: ["**/*.urdf", "**/*.xml", "**/*.mjcf", "**/*.usd", "**/*.usda", "**/*.usdc", "**/*.usdz", "**/*.stl", "**/*.obj", "**/*.dae"]
+permissions:
+  contents: read
+  security-events: write
+  pull-requests: write
+jobs:
+  robot-model-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: satyamdas03/robocad-check@v1
+        with:
+          comment: "true"
+          usd: "true"
+```
+
+Already have findings you will fix later? Run `robocad-check . --write-baseline .robocad-baseline.json`, commit the file, and add `baseline: .robocad-baseline.json` under `with:`. Only new findings then fail a pull request. The full workflow, with push checks and the JUnit report, is `examples/robot-ci.yml`. SDF is checked in the [browser checker](https://robocad-twin-check.netlify.app/), not yet here.
+
+## Checked with RoboCAD badge
+
+For a repository whose models pass, or whose findings are fixed:
+
+```markdown
+[![Checked with RoboCAD](https://img.shields.io/badge/checked%20with-RoboCAD-0070a8)](https://robocad-twin-check.netlify.app/)
+```
+
 ## Options
 
 | Flag | What it does |
@@ -95,6 +131,7 @@ A fuller example is in `examples/robot-ci.yml`.
 | `mesh-roots` | | Extra folders to search for meshes, one per line. |
 | `exclude` | | Globs of paths to leave out, one per line. |
 | `mjcf` | `true` | Install MuJoCo so MJCF files can be checked. |
+| `usd` | `false` | Install usd-core so USD files are checked. Without it they are skipped. |
 | `comment` | `false` | Post or update one pull request comment. Skipped on fork pull requests, whose token cannot write. |
 | `upload-sarif` | `true` | Upload SARIF to code scanning. Private repositories need GitHub Advanced Security; the step may fail without failing the job. |
 | `python-version` | `3.12` | Python for the checks (3.10 or newer). |
@@ -102,7 +139,7 @@ A fuller example is in `examples/robot-ci.yml`.
 
 Outputs: `exit-code` (0 clean, 1 findings, 2 a file or the baseline could not be read), `verdict`, `fails`, `warns`, and the paths `json`, `sarif`, `junit`, `markdown`.
 
-In the Action, `.xacro` files are skipped (run xacro in an earlier step and check the URDF it writes), `.xml` files are checked only when their root is `<mujoco>`, and USD needs `robocad-check[usd]`, which the Action does not install.
+In the Action, `.xacro` files are skipped (run xacro in an earlier step and check the URDF it writes), `.xml` files are checked only when their root is `<mujoco>`, and USD files are checked only with `usd: "true"`.
 
 ## Isaac Lab ArticulationCfg
 

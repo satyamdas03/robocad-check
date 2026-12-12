@@ -1,12 +1,13 @@
-# Copy to .github/workflows/robot-ci.yml in your robot repository.
-# Checks the URDF and MJCF files a push or pull request touches.
+# Copy to .github/workflows/robot-ci.yml in your robot repository. Nothing else to set up.
+# Checks the URDF, MJCF and USD files each pull request (and push) touches, and their meshes.
 name: Robot model check
 
 on:
-  push:
-    paths: ["**/*.urdf", "**/*.xml", "**/*.mjcf", "**/*.stl", "**/*.obj", ".robocad-baseline.json"]
   pull_request:
-    paths: ["**/*.urdf", "**/*.xml", "**/*.mjcf", "**/*.stl", "**/*.obj", ".robocad-baseline.json"]
+    paths: ["**/*.urdf", "**/*.xml", "**/*.mjcf", "**/*.usd", "**/*.usda", "**/*.usdc", "**/*.usdz", "**/*.stl", "**/*.obj", "**/*.dae", ".robocad-baseline.json"]
+  push:
+    branches: [main, master]
+    paths: ["**/*.urdf", "**/*.xml", "**/*.mjcf", "**/*.usd", "**/*.usda", "**/*.usdc", "**/*.usdz", "**/*.stl", "**/*.obj", "**/*.dae", ".robocad-baseline.json"]
 
 permissions:
   contents: read
@@ -25,6 +26,7 @@ jobs:
         with:
           fail-on: fail        # or warn, or never
           comment: "true"      # one summary comment on the pull request, updated in place
+          usd: "true"          # check USD files too (installs usd-core); "false" skips them
           # baseline: .robocad-baseline.json   # fail only on findings not in this file
           # working-directory: robots/arm      # run in a subfolder
           # mesh-roots: |                      # extra folders to search for package:// meshes

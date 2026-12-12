@@ -116,10 +116,23 @@ def _install_shims(tmp_path: Path) -> tuple[Path, Path]:
     ("./dist/robocad_check-0.1.0-py3-none-any.whl", "", "true", "./dist/robocad_check-0.1.0-py3-none-any.whl[mjcf]"),
 ])
 def test_install_step_asks_pip_for_the_right_requirement(tmp_path, package, version, mjcf, expected):
+    _check_install(tmp_path, package, version, mjcf, "false", expected)
+
+
+@needs_bash
+@pytest.mark.parametrize("mjcf,usd,expected", [
+    ("true", "true", "{own}[mjcf,usd]"),
+    ("false", "true", "{own}[usd]"),
+])
+def test_install_step_adds_usd_when_asked(tmp_path, mjcf, usd, expected):
+    _check_install(tmp_path, "", "", mjcf, usd, expected)
+
+
+def _check_install(tmp_path, package, version, mjcf, usd, expected):
     bin_dir, log = _install_shims(tmp_path)
     # GitHub gives a native path (backslashes on Windows runners); pip gets forward slashes.
     env = {**os.environ, "PATH": os.pathsep.join([str(bin_dir), os.environ.get("PATH", "")]),
-           "GITHUB_ACTION_PATH": str(PACKAGE), "RC_PACKAGE": package, "RC_MJCF": mjcf, "RC_VERSION": version}
+           "GITHUB_ACTION_PATH": str(PACKAGE), "RC_PACKAGE": package, "RC_MJCF": mjcf, "RC_USD": usd, "RC_VERSION": version}
     work = tmp_path / "work"
     work.mkdir()
     result = _run_step("Install robocad-check", env, work)

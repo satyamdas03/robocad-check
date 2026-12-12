@@ -85,6 +85,31 @@ def _glob(pattern: str, root: Path) -> list[Path]:
     return list(root.glob(relative.as_posix())) if str(relative) not in ("", ".") else []
 
 
+def _walk(folder: Path) -> list[Path]:
+    """Files under ``folder`` that match DEFAULT_PATTERNS, without descending into SKIP_DIRS (a
+    node_modules or .venv can hold more files than the rest of the repository). Names match as
+    ``Path.glob`` matches them: case-insensitive on Windows, case-sensitive elsewhere."""
+    suffixes = [pattern.rsplit("/", 1)[-1] for pattern in DEFAULT_PATTERNS]
+    out: list[Path] = []
+    stack = [folder]
+    while stack:
+        current = stack.pop()
+        try:
+            entries = list(os.scandir(current))
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    if entry.name not in SKIP_DIRS:
+                        stack.append(Path(entry.path))
+                elif entry.is_file() and any(fnmatch.fnmatch(entry.name, s) for s in suffixes):
+                    out.append(Path(entry.path))
+            except OSError:
+                continue
+    return out
+
+
 def collect(inputs: list[str], root: Path, excludes: list[str]) -> list[Path]:
     """Files named directly, folders searched with the default patterns, globs relative to root."""
     found: list[Path] = []
@@ -93,8 +118,7 @@ def collect(inputs: list[str], root: Path, excludes: list[str]) -> list[Path]:
         if candidate.is_file():
             found.append(candidate)
         elif candidate.is_dir():
-            for pattern in DEFAULT_PATTERNS:
-                found += [p for p in candidate.glob(pattern) if p.is_file() and not _skipped_dir(p, root)]
+            found += [p for p in _walk(candidate) if not _skipped_dir(p, root)]
         else:
             found += [p for p in _glob(item, root) if p.is_file() and not _skipped_dir(p, root)]
     out, seen = [], set()
@@ -812,7 +836,7 @@ def _check_mjcf(path: Path, root: Path, mesh_roots: list[Path], shown: str, comp
     try:
         import mujoco  # noqa: F401
     except Exception:
-        return FileReport(shown, "mjcf", "error", "MJCF needs MuJoCo: pip install 'robocad-check[mjcf]'.")
+        return FileReport(shown, "mjcf", "error", 'MJCF needs MuJoCo: pip install "robocad-check[mjcf]".')
     v2 = engine.load()
     try:
         # v2 corrects the MJCF rows the frozen reader gets wrong (welded bodies, bare frames) and

@@ -1,5 +1,5 @@
 name: RoboCAD model check
-description: Physics checks for URDF and MJCF robot models on every push and pull request.
+description: Physics checks for URDF, MJCF and USD robot models on every push and pull request.
 author: RoboCAD
 branding:
   icon: check-square
@@ -42,6 +42,10 @@ inputs:
     description: "'true' installs MuJoCo so MJCF files can be checked."
     required: false
     default: "true"
+  usd:
+    description: "'true' installs usd-core so USD files (.usd, .usda, .usdc, .usdz) are checked. Without it they are skipped."
+    required: false
+    default: "false"
   comment:
     description: "'true' posts or updates one pull request comment with the summary. Needs pull-requests: write."
     required: false
@@ -108,11 +112,15 @@ runs:
       env:
         RC_PACKAGE: ${{ inputs.package }}
         RC_MJCF: ${{ inputs.mjcf }}
+        RC_USD: ${{ inputs.usd }}
         RC_VERSION: ${{ inputs.version }}
       run: |
         set -euo pipefail
         extras=""
-        if [ "$RC_MJCF" = "true" ]; then extras="[mjcf]"; fi
+        wanted=()
+        if [ "$RC_MJCF" = "true" ]; then wanted+=(mjcf); fi
+        if [ "${RC_USD:-false}" = "true" ]; then wanted+=(usd); fi
+        if [ ${#wanted[@]} -gt 0 ]; then extras="[$(IFS=,; echo "${wanted[*]}")]"; fi
         if [ -n "$RC_PACKAGE" ]; then
           spec="${RC_PACKAGE}${extras}"
         elif [ -n "$RC_VERSION" ]; then

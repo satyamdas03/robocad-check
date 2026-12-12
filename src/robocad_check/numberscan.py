@@ -29,6 +29,9 @@ NUMERIC: dict[str, tuple[str, ...]] = {
     "calibration": ("rising", "falling"),
 }
 
+# Attributes that hold a list of numbers; every other attribute in NUMERIC holds exactly one number.
+VECTORS: dict[str, tuple[str, ...]] = {"origin": ("xyz", "rpy"), "axis": ("xyz",), "mesh": ("scale",), "box": ("size",)}
+
 _NUMBER_CHARS = set("0123456789+-.eE")
 # Punctuation typed on a CJK or full-width keyboard where ASCII belongs.
 _LOOKALIKES = str.maketrans({"。": ".", "．": ".", "，": " ", "、": " ", "－": "-", "＋": "+", "　": " "})
@@ -60,10 +63,16 @@ def _tokens(value: str) -> list[str]:
     return value.replace(",", " ").split()
 
 
-def _characters(value: str) -> list[str]:
+def _single_readable(value: str) -> bool:
+    # One number: float() must read the whole value. "1,5" and "" (or only spaces) are not numbers,
+    # and the check modules raise on them.
+    return bool(value.strip()) and _readable(value)
+
+
+def _characters(value: str, single: bool = False) -> list[str]:
     out: list[str] = []
     for char in dict.fromkeys(value):
-        if char in _NUMBER_CHARS or char.isspace() or char == ",":
+        if char in _NUMBER_CHARS or char.isspace() or (char == "," and not single):
             continue
         if char.isascii():
             out.append(repr(char))
@@ -72,7 +81,13 @@ def _characters(value: str) -> list[str]:
     return out
 
 
-def _suggestion(value: str) -> str | None:
+def _suggestion(value: str, single: bool = False) -> str | None:
+    if single:
+        # A decimal comma ("1,5") in a value that holds one number.
+        candidate = unicodedata.normalize("NFKC", value.translate(_LOOKALIKES)).strip()
+        if candidate.count(",") == 1:
+            candidate = candidate.replace(",", ".")
+        return candidate if candidate and candidate.isascii() and _readable(candidate) and "," not in candidate else None
     fixed = " ".join(unicodedata.normalize("NFKC", value.translate(_LOOKALIKES)).replace(",", " ").split())
     tokens = fixed.split()
     if not tokens or not all(_readable(token) and token.isascii() for token in tokens):
@@ -91,12 +106,15 @@ def scan(text: str) -> list[BadNumber]:
         stack.append((tag, attrs.get("name", "")))
         for attribute in NUMERIC.get(tag, ()):
             value = attrs.get(attribute)
-            if value is None or all(_readable(token) for token in _tokens(value)):
+            if value is None:
+                continue
+            single = attribute not in VECTORS.get(tag, ())
+            if (_single_readable(value) if single else all(_readable(token) for token in _tokens(value))):
                 continue
             joint = next((name for kind, name in reversed(stack) if kind == "joint"), "")
             link = next((name for kind, name in reversed(stack) if kind == "link"), "")
             found.append(BadNumber(parser.CurrentLineNumber, tag, attribute, value, joint, link,
-                                   _characters(value), _suggestion(value)))
+                                   _characters(value, single), _suggestion(value, single)))
 
     parser.StartElementHandler = start
     parser.EndElementHandler = lambda _tag: stack.pop() if stack else None
@@ -110,6 +128,9 @@ def scan(text: str) -> list[BadNumber]:
 def explanation(found: list[BadNumber]) -> str:
     parts = []
     for bad in found[:_SHOWN]:
+        if not bad.value.strip():
+            parts.append(f'line {bad.line}: <{bad.element} {bad.attribute}="{bad.value}"> is empty')
+            continue
         what = ", ".join(bad.characters) or "no digits"
         hint = f"; probably {bad.suggestion}" if bad.suggestion else ""
         parts.append(f'line {bad.line}: <{bad.element} {bad.attribute}="{bad.value}"> is not a number ({what}{hint})')

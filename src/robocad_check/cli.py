@@ -17,6 +17,10 @@ from pathlib import Path
 from robocad_check import __version__, baseline, core, datasheet, default_pose, engine, fixer, isaac_cfg, limits, maker, meshes, one_change, report, trainpath, zero_action
 
 
+
+# Above this many model files, a run says how many before it starts.
+MANY_FILES = 200
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="robocad-check",
@@ -521,6 +525,11 @@ def main(argv: list[str] | None = None) -> int:
                 mode="changed", base=args.changed_since,
                 note=f"Checked {len(selected)} of {len(candidates)} model file(s): those changed since {args.changed_since[:12]} or using a changed mesh.",
             )
+
+    if len(candidates) > MANY_FILES:
+        # A bare run in a big repository checks every model under it; say so before the wait.
+        print(f"robocad-check: checking {len(candidates)} model files under {args.root} "
+              "(pass a file or folder to check fewer)", file=sys.stderr, flush=True)
 
     # Every matched file is checked, because code scanning treats each SARIF upload as the whole
     # picture for its category: a SARIF holding only the changed files would mark the alerts on

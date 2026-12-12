@@ -118,3 +118,40 @@ def test_cli_does_not_crash_on_a_console_that_cannot_print_the_character(tmp_pat
 def test_values_python_reads_are_not_flagged(tmp_path, value):
     report = core.check_file(_write(tmp_path / "robot.urdf", _urdf(upper=value)), tmp_path, [])
     assert "bad_numbers" not in _row(report, "parse")["measured"]
+
+
+# Reported 12 Dec 2026 from the browser checker parity work: both values crashed 0.1.5 with
+# "checks crashed: ValueError" because the scan split on commas and treated an empty value as fine.
+def test_decimal_comma_in_a_single_number_is_a_parse_fail(tmp_path):
+    path = _write(tmp_path / "robot.urdf", _urdf(upper="1,5"))
+    report = core.check_file(path, tmp_path, [])
+    parse = _row(report, "parse")
+    assert parse["status"] == "fail"
+    found = parse["measured"]["bad_numbers"]
+    assert [(f["line"], f["attribute"], f["value"], f["characters"], f["suggestion"]) for f in found] == [
+        (13, "upper", "1,5", ["','"], "1.5")
+    ]
+    assert "crashed" not in parse["explanation"]
+
+
+def test_empty_single_number_is_a_parse_fail(tmp_path):
+    path = _write(tmp_path / "robot.urdf", _urdf(upper=""))
+    parse = _row(core.check_file(path, tmp_path, []), "parse")
+    assert parse["status"] == "fail"
+    found = parse["measured"]["bad_numbers"]
+    assert [(f["line"], f["attribute"], f["value"], f["suggestion"]) for f in found] == [(13, "upper", "", None)]
+    assert 'upper=""> is empty' in parse["explanation"]
+
+
+@pytest.mark.parametrize("value", ["1,5", "", "   "])
+def test_cli_exits_1_not_2_on_these_values(tmp_path, value):
+    path = _write(tmp_path / "robot.urdf", _urdf(upper=value))
+    assert cli.main([str(path), "--root", str(tmp_path)]) == 1
+
+
+@pytest.mark.parametrize("xyz", ["", "0 0", "0,0,0.1"])
+def test_vectors_the_checks_cannot_read_are_flagged_or_read(tmp_path, xyz):
+    path = _write(tmp_path / "robot.urdf", _urdf(xyz=xyz))
+    report = core.check_file(path, tmp_path, [])
+    assert report.status == "checked"
+    assert not any("crashed" in (row.get("explanation") or "") for row in report.rows)
