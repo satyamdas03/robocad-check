@@ -17,6 +17,15 @@ Every fail and warn row points at the `<link>`, `<joint>` or `<body>` it is abou
 
 Exit codes: `0` no blocking findings, `1` a row at or above `--fail-on` (default `fail`), `2` a file could not be checked, or bad usage.
 
+Some findings name their cause directly:
+
+- A model file that is a Git LFS pointer (the repository was cloned without `git lfs pull`) is an error that says so; meshes that are LFS pointers are named in a note.
+- A MuJoCo schema error ("unrecognized attribute") says the file may be written for another MuJoCo version, with the installed version.
+- A xacro that reads a launch argument it never declares (`$(arg X)` with no `<xacro:arg name="X" default="...">`) says how a ROS launch file passes it, instead of only the parser's error.
+- `rest_outside_limits` on an MJCF also judges each `<key>`: a keyframe that starts a limited joint outside its own range (by more than 1% of the range) turns the row to warn and names the key and joints.
+- `inertia_units` lists a link with mass but an all-zero inertia under `no_inertia` (`inertia_zeroish` names it) rather than calling it a unit error, and prints each flagged link's ratio.
+- In a folder scan, two models of the same robot (files sharing at least 3 link names, and at least half of the smaller file's) with a link mass one digit apart (2.2556 kg in one, 0.2556 kg in the other) each get a `sibling_mass_typo` info row naming the other file. `--compare` then compares every link mass of the pair.
+
 ## Check every pull request: copy one file
 
 Save this as `.github/workflows/robot-ci.yml` in your robot repository. Every pull request that touches a URDF, MJCF or USD file, or a mesh, is checked; findings show on the changed line and in one pull request comment.
@@ -227,6 +236,8 @@ Per joint and quantity (effort, velocity) it gives the robot file's value, each 
 - A list with no joint names beside it (`motor_effort_limit_list: [...]`) is read in the model's joint order only when the model is MJCF (its document order is MuJoCo's; a URDF's need not be the simulator's) and the list has exactly one value per joint; the field and a note say so. Any other unnamed list is listed as not read.
 - YAML (`pip install 'robocad-check[yaml]'`): the same names as keys, a map of joint name or regular expression to number, or a group with `joint_names_expr`.
 - Constants are folded: module and class names assigned one value, arithmetic on them (`23.5 * GEAR`), `[x] * n`, list and dict comprehensions over a literal list or `range(n)`, `abs` / `min` / `max` / `round`, and names imported from modules inside `--root` (`limits` defaults `--root` to `.`; the main run uses its own `--root`). A name assigned two different values is not read.
+- humanoid-gym style `class safety: torque_limit = 0.85` is read as a training clip: that factor times the effort of the URDF its `asset.file` names (found inside `--root`), shown as its own column.
+- An MJCF joint driven by one actuator with no `forcerange` (a position actuator, or a motor with no `ctrlrange`) shows "no limit" and counts as a difference against a config that caps its torque.
 - Computed at run time, listed as "computed at run time: not read" with file and line, never zero and never the default written in the code: a call to any other function, `os.environ` / `os.getenv`, a file read.
 
 ### Torque–speed curves

@@ -93,13 +93,27 @@ def mjcf_structure(path: str | Path) -> dict | None:
     parents = {names[i]: names[int(mj.body_parentid[i])] for i in range(1, mj.nbody)}
     top = [names[i] for i in range(1, mj.nbody) if int(mj.body_parentid[i]) == 0]
     welded = [names[i] for i in range(1, mj.nbody) if int(mj.body_parentid[i]) != 0 and int(mj.body_jntnum[i]) == 0]
-    return {"parents": parents, "top": top, "welded": welded, "world": names[0]}
+    static = [names[i] for i in range(1, mj.nbody) if int(mj.body_parentid[i]) == 0 and int(mj.body_jntnum[i]) == 0]
+    return {"parents": parents, "top": top, "welded": welded, "static": static, "world": names[0]}
+
+
+def _tree_summary(roots: list[str], static: list[str]) -> str:
+    """How the top level reads (12 Dec 2026): in MJCF the world body is the one root, so several
+    top-level bodies (a robot and loose objects, or Apollo's empty ``world_link``) are a scene, not a
+    malformed tree."""
+    if len(roots) <= 1:
+        return ""
+    fixed = f" ({len(static)} with no joint, fixed to the world: {', '.join(static)})" if static else ""
+    return f" The root is the world body: {len(roots)} top-level bodies hang from it{fixed}, as in a scene."
 
 
 def correct_tree(row: dict, model: tier1.RobotModel, structure: dict) -> dict:
-    """The ``tree`` row with MuJoCo's nesting as the tree: roots are the bodies under the world
-    body, welded bodies are attached to their parent, and a joint whose parent is the world body is
-    resolved. Duplicates and cycles are kept from the frozen row."""
+    """The ``tree`` row with MuJoCo's nesting as the tree: the world body is the root, so every
+    top-level body hangs from it (listed in ``roots``; one with no joint is fixed to the world and
+    also listed in ``static``), welded bodies are attached to their parent, and a joint whose parent
+    is the world body is resolved. Duplicates, cycles and unresolved joint ends fail; how many bodies
+    sit at the top level does not (12 Dec 2026: Apollo's empty ``world_link`` and a robot with a loose
+    object both failed before). Duplicates and cycles are kept from the frozen row."""
     world = structure["world"]
     unresolved = [
         joint.name
@@ -109,22 +123,25 @@ def correct_tree(row: dict, model: tier1.RobotModel, structure: dict) -> dict:
         and not (joint.child == "" and joint.parent in (*model.links, world))
     ]
     roots = list(structure["top"])
+    static = list(structure.get("static", []))
     duplicates = row["measured"]["duplicates"]
     cycles = row["measured"]["cycles"]
-    bad = bool(duplicates) or len(roots) != 1 or bool(unresolved) or bool(cycles)
+    bad = bool(duplicates) or not roots or bool(unresolved) or bool(cycles)
     measured = {
         "roots": roots,
         "duplicates": duplicates,
         "unresolved_joint_ends": unresolved,
         "cycles": cycles,
         "welded": list(structure["welded"]),
+        "static": static,
         "tier1_status": row["status"],
         "tier1_roots": row["measured"]["roots"],
     }
+    summary = _tree_summary(roots, static)
     if bad:
         explanation = f"the kinematic tree is malformed. {WELD_NOTE}"
     else:
-        explanation = f"One root, no orphans, no cycles, no duplicate names. {WELD_NOTE}"
+        explanation = f"One root, no orphans, no cycles, no duplicate names.{summary} {WELD_NOTE}"
     return {"id": "tree", "status": "fail" if bad else "pass", "measured": measured, "threshold": row["threshold"], "explanation": explanation}
 
 
@@ -167,11 +184,21 @@ def correct_mass_nonpositive(row: dict, model: tier1.RobotModel, structure: dict
     joint (what MuJoCo does with it). Unchanged rows come back as they were."""
     joined = joined_model(model, structure)
     result = tier1.check_mass_nonpositive(joined)
-    if result.status == row["status"] and result.measured == row["measured"]:
+    status, measured, explanation = result.status, dict(result.measured), result.explanation
+    static = [name for name in measured.get("nonpositive", []) if name in set(structure.get("static", []))]
+    if static:  # fixed to the world: its mass never enters the dynamics (Apollo world_link, 12 Dec 2026)
+        measured["nonpositive"] = [name for name in measured["nonpositive"] if name not in static]
+        measured["exempt_static"] = static
+        status = "fail" if measured["nonpositive"] else "pass"
+        if status == "fail":
+            explanation = f"{len(measured['nonpositive'])} link(s) with mass <= 0 that can move."
+        else:
+            explanation = "Every moving link states a positive mass."
+        explanation += f" Exempt, fixed to the world (a top-level body with no joint): {', '.join(static)}."
+    if status == row["status"] and measured == row["measured"]:
         return row
-    measured = dict(result.measured)
     measured["tier1_status"] = row["status"]
-    return {"id": row["id"], "status": result.status, "measured": measured, "threshold": result.threshold, "explanation": f"{result.explanation} {WELD_NOTE}"}
+    return {"id": row["id"], "status": status, "measured": measured, "threshold": result.threshold, "explanation": f"{explanation} {WELD_NOTE}"}
 
 
 def welded_frames(model: tier1.RobotModel, welded: list[str] | set[str]) -> list[str]:
@@ -287,28 +314,287 @@ def _listed(names: list[str]) -> str:
     return ", ".join(names)
 
 
-def mjcf_joint_rows(path: str | Path) -> dict[str, dict] | None:
-    """``limits`` and ``effort_velocity`` for an MJCF, read from the file (``mjcf_reader``), or None when
-    the file does not read, uses an element the reader does not follow, or has no hinge or slide joint
-    (the frozen rows stand). Joints are named as ``load_mjcf`` names them (``joint_<index>`` unnamed)."""
+def _reader_joints(doc) -> tuple[list[tuple], dict[str, list[tuple[bool, bool]]]]:
+    """(hinge and slide joints as (name, type, limited, range), name -> (bounded, gear 0) per driving
+    actuator) read from the file. A force is bounded by the joint's actuatorfrcrange, the actuator's
+    forcerange, or a control range on an actuator whose force is gain x control (a motor, or a general
+    actuator with a fixed gain, no bias and no dynamics: flybody's wings, 12 Dec 2026)."""
+    every = [joint for body in doc.bodies for joint in body.joints]
+    driving: dict[str, list] = {}
+    for actuator in doc.actuators:
+        if actuator.joint:
+            driving.setdefault(actuator.joint, []).append(actuator)
+    moving, acts = [], {}
+    for index, joint in enumerate(every):
+        if joint.type not in ("hinge", "slide"):
+            continue
+        name = joint.name or f"joint_{index}"
+        moving.append((name, joint.type, joint.limited, tuple(joint.range)))
+        acts[name] = [
+            (joint.actfrc_limited or a.forcelimited or (a.ctrllimited and (a.tag == "motor" or a.direct_gain is not None)), a.gear == 0.0)
+            for a in (driving.get(joint.name, []) if joint.name else [])
+        ]
+    return moving, acts
+
+
+def _compiled_joints(path: str | Path) -> tuple[list[tuple], dict[str, list[tuple[bool, bool]]]]:
+    """``_reader_joints`` from the model MuJoCo compiles (includes, frames and defaults resolved)."""
+    import mujoco
+
+    model = mujoco.MjModel.from_xml_path(str(path))
+    kinds = {int(mujoco.mjtJoint.mjJNT_HINGE): "hinge", int(mujoco.mjtJoint.mjJNT_SLIDE): "slide"}
+    moving, acts, names = [], {}, {}
+    for j in range(model.njnt):
+        kind = kinds.get(int(model.jnt_type[j]))
+        if kind is None:
+            continue
+        name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, j) or f"joint_{j}"
+        moving.append((name, kind, bool(model.jnt_limited[j]), (float(model.jnt_range[j, 0]), float(model.jnt_range[j, 1]))))
+        acts[name], names[j] = [], name
+    joint_trn = (int(mujoco.mjtTrn.mjTRN_JOINT), int(mujoco.mjtTrn.mjTRN_JOINTINPARENT))
+    for a in range(model.nu):
+        j = int(model.actuator_trnid[a, 0])
+        if int(model.actuator_trntype[a]) not in joint_trn or j not in names:
+            continue
+        direct = (
+            int(model.actuator_gaintype[a]) == int(mujoco.mjtGain.mjGAIN_FIXED)
+            and int(model.actuator_biastype[a]) == int(mujoco.mjtBias.mjBIAS_NONE)
+            and int(model.actuator_dyntype[a]) == int(mujoco.mjtDyn.mjDYN_NONE)
+        )
+        bounded = bool(model.jnt_actfrclimited[j]) or bool(model.actuator_forcelimited[a]) or (direct and bool(model.actuator_ctrllimited[a]))
+        acts[names[j]].append((bounded, float(model.actuator_gear[a, 0]) == 0.0))
+    return moving, acts
+
+
+def not_judged_joint_rows(unsupported: list[str], why: str) -> dict[str, dict]:
+    """Skipped ``limits`` / ``effort_velocity`` rows for an MJCF whose joints could not be read."""
+    note = f"Not judged: the file uses {', '.join(unsupported)}, which the plain reader does not follow, and {why}."
+    measured = {"examined": 0, "unsupported": list(unsupported)}
+    return {
+        "limits": {"id": "limits", "status": "skipped", "measured": dict(measured), "threshold": {"rule": MJCF_LIMITS_RULE}, "explanation": note},
+        "effort_velocity": {"id": "effort_velocity", "status": "skipped", "measured": dict(measured), "threshold": {"rule": MJCF_FORCE_RULE}, "explanation": f"{note} {VELOCITY_NOTE}"},
+    }
+
+
+def correct_units(rows: list[dict], raw: dict[str, float] | None, scaled: dict[str, float] | None) -> list[dict]:
+    """Re-judge the frozen ``inertia_units`` warn on the mesh as the file scales it. The frozen row sizes
+    a link by its raw mesh (``tier1_diagonals``), so a part drawn in millimetres with scale="0.001"
+    read as a units error (SO-101's camera mount, 12 Dec 2026). A flagged link whose ratio falls inside
+    the band once sized by its scaled mesh (``extra_diagonals``) moves to ``rescaled``; nothing is added."""
+    if not raw or not scaled:
+        return rows
+    out = []
+    for row in rows:
+        if row["id"] != "inertia_units" or row["status"] != "warn":
+            out.append(row)
+            continue
+        keep, rescaled = [], []
+        for entry in row["measured"].get("outside", []):
+            size, real = raw.get(entry["link"]), scaled.get(entry["link"])
+            if size and real and real > 0.0 and abs(size - real) > 1e-12 * size:
+                factor = size / real
+                ratio = entry["ratio"] * (factor * factor)
+                if 1e-3 <= ratio <= 1e3:
+                    rescaled.append({"link": entry["link"], "ratio_raw": entry["ratio"], "ratio": ratio})
+                    continue
+            keep.append(entry)
+        if not rescaled:
+            out.append(row)
+            continue
+        measured = {**row["measured"], "outside": keep, "rescaled": rescaled}
+        measured.setdefault("tier1_status", row["status"])
+        lead = row["explanation"] if keep else "Inertia magnitudes are consistent with mass and size."
+        names = ", ".join(r["link"] for r in rescaled)
+        out.append({
+            "id": row["id"], "status": "warn" if keep else "pass", "measured": measured, "threshold": row["threshold"],
+            "explanation": f"{lead} Cleared once sized on the mesh as the file scales it: {names}.",
+        })
+    return out
+
+
+# A keyframe value counts as outside when it passes a limit by more than 1% of the joint's range (at least
+# 1e-6). Calibrated 12 Dec 2026 on 124 MJCFs with keyframes (342-file lead corpus + MuJoCo Menagerie): the
+# reader agrees with compiled MuJoCo on every file; at 1% the Menagerie hits (wxai joint_1 2.3 mrad, lite6
+# fingers 1e-5 m, g1 thumbs 2.8 mrad, all under 0.2% of their range) pass and Apollo's stand key does not.
+KEYFRAME_MARGIN = 0.01
+
+
+def keyframes_outside(path: str | Path) -> list[dict] | None:
+    """Per keyframe, the limited hinge and slide joints its ``qpos`` puts outside their own range, read from
+    the file (``mjcf_reader``). None when the file does not read or uses an element the reader does not
+    follow. A key whose qpos is not as long as the model's is skipped: MuJoCo refuses it, so the parse row
+    already fails (a file of keys alone, written to be included, has no joints of its own)."""
     from robocad_check._vendor import mjcf_reader
 
     doc = mjcf_reader.read_mjcf(path)
-    if doc.error or doc.unsupported:
+    if doc.error:
         return None
-    every = [joint for body in doc.bodies for joint in body.joints]
-    moving = [(joint.name or f"joint_{index}", joint) for index, joint in enumerate(every) if joint.type in ("hinge", "slide")]
+    if doc.unsupported:
+        return _compiled_keyframes_outside(path)
+    if not doc.keyframes:
+        return None
+    layout = mjcf_reader.qpos_layout(doc)
+    joints = {joint.name: joint for body in doc.bodies[1:] for joint in body.joints if joint.name}
+    width = sum(w for _, _, w in layout)
+    out = []
+    for number, key in enumerate(doc.keyframes):
+        qpos = key.get("qpos") or []
+        name = key.get("name") or f"key {number}"
+        if not qpos:
+            continue  # no qpos: the key keeps each joint's qpos0
+        if len(qpos) != width:
+            continue
+        bad = []
+        for joint_name, address, size in layout:
+            joint = joints.get(joint_name)
+            if size != 1 or joint is None or joint.type not in ("hinge", "slide") or not joint.limited:
+                continue
+            value, (lower, upper) = qpos[address], joint.range
+            if _outside(value, lower, upper):
+                bad.append({"joint": joint_name, "value": value, "lower": lower, "upper": upper})
+        if bad:
+            out.append({"keyframe": name, "joints": bad})
+    return out
+
+
+def _outside(value: float, lower: float, upper: float) -> bool:
+    margin = max(1e-6, KEYFRAME_MARGIN * abs(upper - lower))
+    return value < lower - margin or value > upper + margin
+
+
+def _compiled_keyframes_outside(path: str | Path) -> list[dict] | None:
+    """``keyframes_outside`` for a file the reader does not follow (``<include>``, ``<frame>``): MuJoCo's
+    spec keeps each key as written (an unstated qpos is empty), the compiled model gives the joints and
+    ranges. None when MuJoCo is missing or does not compile the file (12 Dec 2026: Apollo is a scene
+    with an include, and its robot file uses frames)."""
+    try:
+        import mujoco
+
+        spec = mujoco.MjSpec.from_file(str(path))
+        model = spec.compile()
+    except Exception:
+        return None
+    out = []
+    for number, key in enumerate(spec.keys):
+        qpos = list(key.qpos)
+        if len(qpos) != model.nq:
+            continue
+        bad = []
+        for j in range(model.njnt):
+            if model.jnt_type[j] not in (mujoco.mjtJoint.mjJNT_HINGE, mujoco.mjtJoint.mjJNT_SLIDE) or not model.jnt_limited[j]:
+                continue
+            value = float(qpos[model.jnt_qposadr[j]])
+            lower, upper = (float(v) for v in model.jnt_range[j])
+            if _outside(value, lower, upper):
+                bad.append({"joint": mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, j) or f"joint_{j}",
+                            "value": value, "lower": lower, "upper": upper})
+        if bad:
+            out.append({"keyframe": key.name or f"key {number}", "joints": bad})
+    return out
+
+
+def keyframe_rows(rows: list[dict], path: str | Path) -> list[dict]:
+    """``rest_outside_limits`` on an MJCF also judges each keyframe (12 Dec 2026: Apollo's "stand" key,
+    written before the hands were added, starts 13 joints outside their ranges). A key MuJoCo starts from
+    with ``mj_resetDataKeyframe`` puts the robot there before the first step; the limit constraint then
+    shoves the joints back. Adds nothing when no key is outside."""
+    found = keyframes_outside(path)
+    if not found:
+        return rows
+    out = []
+    for row in rows:
+        if row["id"] != "rest_outside_limits":
+            out.append(row)
+            continue
+        parts = []
+        for key in found:
+            names = ", ".join(j["joint"] for j in key["joints"][:6]) + (f" and {len(key['joints']) - 6} more" if len(key["joints"]) > 6 else "")
+            parts.append(f"Keyframe {key['keyframe']} puts {len(key['joints'])} joint(s) outside their own range ({names}).")
+        lead = row["explanation"] if row["status"] == "warn" else ""
+        measured = {**row["measured"], "keyframes_outside": found, "status_without_keyframes": row["status"]}
+        out.append({
+            "id": row["id"], "status": "warn", "measured": measured, "threshold": row["threshold"],
+            "explanation": " ".join(p for p in [lead, *parts, "Check the key's qpos against the joint order (a joint added since the key was written shifts every value after it)."] if p),
+        })
+    return out
+
+
+UNITS_WRONG = "possible unit error (e.g. g.mm^2 as kg.m^2)"
+
+
+def explain_units(rows: list[dict], raw: dict[str, float] | None, scaled: dict[str, float] | None) -> list[dict]:
+    """Say what a flagged ``inertia_units`` link is (12 Dec 2026, gap 5: "ratio 0.0" read as a unit error).
+    A link with mass and an all-zero inertia has ratio 0: there is no unit to judge, so it moves to
+    ``no_inertia`` (``inertia_zeroish`` names it). Each link still outside is named with its ratio in readable
+    form, sized on its mesh as the file scales it when that is known (``ratio_scaled``)."""
+    out = []
+    for row in rows:
+        if row["id"] != "inertia_units" or row["status"] != "warn":
+            out.append(row)
+            continue
+        measured = dict(row["measured"])
+        entries = measured.get("outside", [])
+        empty = [e["link"] for e in entries if e["ratio"] == 0.0]
+        keep = []
+        for entry in entries:
+            if entry["ratio"] == 0.0:
+                continue
+            size, real = (raw or {}).get(entry["link"]), (scaled or {}).get(entry["link"])
+            if size and real and real > 0.0 and abs(size - real) > 1e-12 * size:
+                entry = {**entry, "ratio_scaled": entry["ratio"] * (size / real) ** 2}
+            keep.append(entry)
+        measured["outside"] = keep
+        if empty:
+            measured["no_inertia"] = empty
+            measured.setdefault("tier1_status", row["status"])
+        parts = []
+        if keep:
+            named = ", ".join(f"{e['link']} (ratio {e.get('ratio_scaled', e['ratio']):.2g})" for e in keep)
+            parts.append(f"{len(keep)} link(s) carry inertia far from mass x size squared, the ratio expected 0.001 to 1000: "
+                         f"{named}. g mm^2 written as kg m^2 is a common cause.")
+        else:
+            parts.append("Inertia magnitudes are consistent with mass and size.")
+        rest = row["explanation"][len(UNITS_WRONG):].strip() if row["explanation"].startswith(UNITS_WRONG) else ""
+        if rest:
+            parts.append(rest)
+        if empty:
+            parts.append(f"Not judged: {', '.join(empty)} state mass but no inertia (every diagonal term 0), so there is no unit to "
+                         "check; inertia_zeroish names them.")
+        out.append({**row, "status": "warn" if keep else "pass", "measured": measured, "explanation": " ".join(parts)})
+    return out
+
+
+def mjcf_joint_rows(path: str | Path) -> dict[str, dict] | None:
+    """``limits`` and ``effort_velocity`` for an MJCF, or None when the file does not read or has no hinge
+    or slide joint (the frozen rows stand). Read from the file (``mjcf_reader``); a file that uses an
+    element the reader does not follow (``<include>``, ``<frame>``) is read from compiled MuJoCo, and
+    is "not judged" when MuJoCo is missing or does not compile it (12 Dec 2026: the frozen URDF rows it
+    fell back to warned "effort or velocity is 0 or missing" on SO-101's scene.xml). Joints are named
+    as ``load_mjcf`` names them (``joint_<index>`` unnamed)."""
+    from robocad_check._vendor import mjcf_reader
+
+    doc = mjcf_reader.read_mjcf(path)
+    if doc.error:
+        return None
+    if doc.unsupported:
+        try:
+            moving, acts = _compiled_joints(path)
+        except ImportError:
+            return not_judged_joint_rows(doc.unsupported, "MuJoCo is not installed")
+        except Exception:
+            return not_judged_joint_rows(doc.unsupported, "MuJoCo did not compile it here")
+    else:
+        moving, acts = _reader_joints(doc)
     if not moving:
         return None
     unlimited, inverted, placeholder = [], [], []
-    for name, joint in moving:
-        if not joint.limited:
+    for name, kind, limited, (low, high) in moving:
+        if not limited:
             unlimited.append(name)
             continue
-        low, high = joint.range
         if low > high:
             inverted.append(name)
-        if joint.type == "hinge" and abs(low + 3.1416) < 0.01 and abs(high - 3.1416) < 0.01:
+        if kind == "hinge" and abs(low + 3.1416) < 0.01 and abs(high - 3.1416) < 0.01:
             placeholder.append(name)
     bad = inverted or placeholder
     note = f' Unlimited by design (no range, or limited="false"): {_listed(unlimited)}.' if unlimited else ""
@@ -318,21 +604,16 @@ def mjcf_joint_rows(path: str | Path) -> dict[str, dict] | None:
         "threshold": {"rule": MJCF_LIMITS_RULE},
         "explanation": ("limits inverted or placeholder" if bad else "Every limited joint carries a usable range.") + note,
     }
-    driving: dict[str, list] = {}
-    for actuator in doc.actuators:
-        if actuator.joint:
-            driving.setdefault(actuator.joint, []).append(actuator)
     driven, not_actuated, unbounded, zero_gear = [], [], [], []
-    for name, joint in moving:
-        actuators = driving.get(joint.name, []) if joint.name else []
+    for name, *_ in moving:
+        actuators = acts.get(name, [])
         if not actuators:
             not_actuated.append(name)
             continue
         driven.append(name)
-        bounded = joint.actfrc_limited or any(a.forcelimited or (a.tag == "motor" and a.ctrllimited) for a in actuators)
-        if not bounded:
+        if not any(bounded for bounded, _ in actuators):
             unbounded.append(name)
-        if any(a.gear == 0.0 for a in actuators):
+        if any(gear0 for _, gear0 in actuators):
             zero_gear.append(name)
     problems = [name for name in driven if name in unbounded or name in zero_gear]
     measured = {"examined": len(driven), "joints": problems, "unbounded": unbounded, "zero_gear": zero_gear, "not_actuated": not_actuated}
@@ -476,7 +757,11 @@ def checks(
     elif gaps.mjcf_missing_meshes(path):
         extra_rows = [gaps.with_nomesh_note(row) for row in extra_rows]
         gap_rows = [gaps.with_nomesh_note(row) for row in gap_rows]
-    return correct_joint_rows(correct_rows(rows, path), path) + extra_rows + gap_rows + [collision.check_collision_duplicate(path), sim.check_sim_notes(path)]
+    rows = correct_units(correct_joint_rows(correct_rows(rows, path), path), mesh_diagonals, extra_mesh_diagonals)
+    rows = explain_units(rows, mesh_diagonals, extra_mesh_diagonals)
+    if is_mjcf(path):
+        extra_rows = keyframe_rows(extra_rows, path)
+    return rows + extra_rows + gap_rows + [collision.check_collision_duplicate(path), sim.check_sim_notes(path)]
 
 
 def is_xacro(path: str | Path) -> bool:

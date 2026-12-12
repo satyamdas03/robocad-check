@@ -744,6 +744,7 @@ def stated_structure(doc) -> dict:
         "parents": {doc.body_name(b.index): doc.body_name(b.parent) if b.parent else "world" for b in doc.bodies[1:]},
         "top": [doc.body_name(b.index) for b in doc.bodies[1:] if b.parent == 0],
         "welded": mjcf_reader.welded_bodies(doc),
+        "static": [doc.body_name(b.index) for b in doc.bodies[1:] if b.parent == 0 and not b.joints],
         "world": "world",
     }
 

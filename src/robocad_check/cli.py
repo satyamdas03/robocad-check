@@ -555,6 +555,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"robocad-check: {exc}", file=sys.stderr)
             return 2
     every = [r for r in (core.check_file(p, root, mesh_roots, compare=compare, limits_configs=limits_configs) for p in candidates) if r is not None]
+    core.sibling_rows(every)
     if walk is not None:
         for item in every:
             trainpath.tag_report(item, walk, root)

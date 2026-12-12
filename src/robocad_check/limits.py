@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import ast
 import math
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -98,6 +99,12 @@ class Side:
     group: str = ""  # Python: the top-level config the values sit in ("" when not one statement)
     curves: list[dict] = field(default_factory=list)  # Python: each torque-speed curve actuator read
     note_groups: dict = field(default_factory=dict)  # Python: note -> the config (group) it belongs to
+    # Python: humanoid-gym ``class safety: torque_limit = f`` (training clips each torque at f x the effort
+    # of the URDF in ``class asset: file``): {"factor", "line", "group", "asset", "asset_line"}
+    scales: list[dict] = field(default_factory=list)
+    # MJCF model: joint -> why MuJoCo applies no torque limit to it (one actuator, read, with no force or
+    # control bound that limits torque). Compared with a config's cap as a difference (12 Dec 2026, TienKung).
+    unbounded: dict = field(default_factory=dict)
 
 
 def quantity_of(name: str) -> str | None:
@@ -196,6 +203,12 @@ def _read_mjcf(path: Path, shown: str) -> Side:
                 if act.read and act.direct_gain is not None and act.ctrllimited:
                     sources.append((gear * abs(act.direct_gain) * max(abs(v) for v in act.ctrlrange),
                                     f"<{act.tag}> ctrlrange x |gear {act.gear:g} x gain {act.direct_gain:g}|"))
+            if not sources and len(actuators) == 1 and actuators[0].read and not doc.unsupported:
+                act = actuators[0]
+                if act.direct_gain is not None:  # force = gain x control, and the control has no range
+                    side.unbounded[joint.name] = f"one <{act.tag}> actuator, no forcerange or ctrlrange"
+                else:
+                    side.unbounded[joint.name] = f"one <{act.tag}> actuator, no forcerange, so its torque is not capped"
             if sources:
                 value = min(v for v, _ in sources)
                 line = index.find(locate.Target("joint", joint.name))
@@ -236,7 +249,8 @@ def _strings(node: ast.AST) -> list[str] | None:
 CURVE_FIELDS = {"saturation_effort", "Y1", "Y2", "X1", "X2", "joint_parameter_lookup"}
 UNBOUNDED = 1e8  # a curve parameter this large (the 1e9 class defaults) states no limit
 ROLES = {"peak": "peak torque", "continuous": "continuous clip", "no_load": "no-load speed",
-         "unused": "not used by this curve's clip"}
+         "unused": "not used by this curve's clip", "safety_clip": "training clip"}
+SAFETY_FIELD = "safety.torque_limit"
 # Isaac Lab actuator configs by class name: the curve each applies (None: no curve, a plain clip).
 KNOWN_ACTUATORS = {
     "ActuatorBaseCfg": None, "ImplicitActuatorCfg": None, "DelayedImplicitActuatorCfg": None,
@@ -496,8 +510,11 @@ def read_python(path: Path, shown: str, reader: pyread.Reader | None = None) -> 
         side.curves.append({"class": info["class"], "kind": kind, "where": f"{shown}:{node.lineno}", "class_where": info["class_where"],
                             "formula": FORMULAS[kind], "joints": patterns or [], "group": group, "numbers": numbers})
 
+    _read_safety(tree, reader, module, side, group_of)
     for scope in ast.walk(tree):
         body = getattr(scope, "body", None)
+        if isinstance(scope, ast.ClassDef) and scope.name.lower() == "safety":
+            continue  # its torque_limit is a fraction of the robot file's effort: _read_safety
         if not isinstance(body, list) or id(scope) in actuator_classes:
             continue
         names_list = None
@@ -565,6 +582,95 @@ def read_python(path: Path, shown: str, reader: pyread.Reader | None = None) -> 
     return _split(side)
 
 
+def _read_safety(tree: ast.AST, reader: pyread.Reader, module, side: Side, group_of: dict) -> None:
+    """humanoid-gym (12 Dec 2026, XBot-L): ``class safety: torque_limit = 0.85`` scales the robot file's effort
+    into the training clip (``legged_robot.py``: ``torque_limits[i] = props["effort"][i] * cfg.safety.torque_limit``).
+    The robot file is the ``file`` of the ``asset`` class in the same config."""
+    for config in ast.walk(tree):
+        if not isinstance(config, ast.ClassDef):
+            continue
+        inner = {c.name.lower(): c for c in config.body if isinstance(c, ast.ClassDef)}
+        safety = inner.get("safety")
+        if safety is None:
+            continue
+        factor = line = None
+        for statement in safety.body:
+            if (isinstance(statement, ast.Assign) and len(statement.targets) == 1
+                    and _target_name(statement.targets[0]) == "torque_limit"):
+                folded = reader.fold(module, statement.value)
+                if isinstance(folded, float) and 0.0 < folded:
+                    factor, line = folded, statement.lineno
+        if factor is None or abs(factor - 1.0) <= TOLERANCE:
+            continue
+        asset = asset_line = None
+        for statement in getattr(inner.get("asset"), "body", []):
+            if (isinstance(statement, ast.Assign) and len(statement.targets) == 1
+                    and _target_name(statement.targets[0]) == "file"):
+                value = reader.fold(module, statement.value)
+                if isinstance(value, str):
+                    asset, asset_line = value, statement.lineno
+        side.scales.append({"factor": factor, "line": line, "group": group_of.get(id(safety), group_of.get(id(config), "")),
+                            "asset": asset, "asset_line": asset_line})
+
+
+def _asset_path(asset: str | None, config_path: Path, root: Path | None, model_path: Path | None = None) -> Path | None:
+    """The robot file an ``asset.file`` names: ``{LEGGED_GYM_ROOT_DIR}/...`` (or any ``{...}`` prefix) is
+    looked for under the folders above the config. The file found, symlinks resolved, must sit inside
+    ``root``; with no root, inside the folder the config and the model file share (never above it)."""
+    if not asset:
+        return None
+    rest = re.sub(r"^\{[^}]*\}/*", "", asset.replace("\\", "/"))
+    if not rest or Path(rest).is_absolute() or ".." in Path(rest).parts:
+        return None
+    config = Path(config_path).resolve()
+    if root is not None:
+        stop = Path(root).resolve()
+    elif model_path is not None:
+        try:
+            stop = Path(os.path.commonpath([config.parent, Path(model_path).resolve().parent]))
+        except ValueError:  # different drives on Windows: nothing is shared, stay in the config's folder
+            stop = config.parent
+    else:
+        stop = config.parent
+    for folder in config.parents:
+        if not folder.is_relative_to(stop):
+            break
+        try:
+            candidate = (folder / rest).resolve()
+        except OSError:
+            continue
+        if candidate.is_relative_to(stop) and candidate.is_file():
+            return candidate
+    return None
+
+
+def _apply_safety(side: Side, config_path: Path, model: Side, model_path: Path, root: Path | None) -> None:
+    """Training clip entries (factor x the asset URDF's effort) for a column with ``scales``, or a note why not."""
+    for scale in side.scales:
+        if scale["group"] and side.group and scale["group"] != side.group:
+            continue
+        where = f"{side.source}:{scale['line']}"
+        target = _asset_path(scale["asset"], config_path, root, model_path)
+        factor = scale["factor"]
+        if target is None:
+            note = (f"{SAFETY_FIELD} = {factor:g} ({where}): training clips each joint's torque at {factor:g} x the effort in the "
+                    f"robot file it loads ({scale['asset'] or 'asset.file not set'}), which was not found, so the clip is not shown.")
+        else:
+            base = model if target.resolve() == Path(model_path).resolve() else read_model(target, target.name)
+            joints = 0
+            for joint in base.joints:
+                effort = _model_value(base, joint, "effort")
+                if effort is None or any(e.quantity == "effort" and _matches(e, joint) for e in side.entries):
+                    continue
+                side.entries.append(Entry("effort", joint, False, factor * effort, SAFETY_FIELD, scale["line"], side.group,
+                                          role="safety_clip"))
+                joints += 1
+            note = (f"{SAFETY_FIELD} = {factor:g} ({where}): training clips each joint's torque at {factor:g} x the effort in "
+                    f"{target.name}, the asset.file it loads (humanoid-gym legged_robot.py), so this column's effort for "
+                    f"{joints} joint(s) is that product.")
+        side.notes.append(note)
+
+
 def _split(side: Side) -> list[Side]:
     """One column per top-level config when a Python file holds several (each ``X_CFG.actuators = {...}``
     or ``X = ArticulationCfg(...)`` is its own robot config); one column otherwise."""
@@ -579,6 +685,7 @@ def _split(side: Side) -> list[Side]:
         part.entries = [e for e in side.entries if e.group == group]
         part.not_read = [item for item in side.not_read if item.get("group", "") == group]
         part.curves = [c for c in side.curves if c.get("group", "") == group]
+        part.scales = [c for c in side.scales if c.get("group", "") in ("", group)]
         out.append(part)
     stray = [item for item in side.not_read if item.get("group", "") not in groups]
     if stray:
@@ -772,7 +879,12 @@ def check(model_path: Path, config_paths: list[Path], *, names: list[str] | None
             raise UsageError(f"{label} is not a file")
     model = read_model(paths[0], shown[0])
     reader = pyread.Reader(root)
-    sides = [side for path, label in zip(paths[1:], shown[1:]) for side in read_config(path, label, reader)]
+    sides = []
+    for path, label in zip(paths[1:], shown[1:]):
+        for side in read_config(path, label, reader):
+            if side.scales:
+                _apply_safety(side, path, model, paths[0], root)
+            sides.append(side)
     sides += [read_recorded(path, path.name) for path in recorded]
     result = {
         "model": shown[0], "config_files": list(shown[1:]), "recorded_files": [p.name for p in recorded], "tolerance": TOLERANCE,
@@ -816,6 +928,11 @@ def check(model_path: Path, config_paths: list[Path], *, names: list[str] | None
                         clips[joint] = first.value
                     if cell["kind"] == "info":
                         cell["ratio"] = first.value / stated if stated else None  # shown, never counted
+                    elif stated is None and quantity == "effort" and joint in model.unbounded:
+                        # the MJCF lets MuJoCo apply any torque here; the config caps it
+                        cell.update(differs=True, unbounded=model.unbounded[joint])
+                        result["counts"]["compared"] += 1
+                        result["counts"]["differ"] += 1
                     elif stated is not None:
                         cell["ratio"] = first.value / stated if stated else None
                         cell["differs"] = abs(first.value / stated - 1.0) > TOLERANCE if stated else first.value != 0.0
@@ -861,7 +978,8 @@ def _matches_any(patterns: list[str], joint: str) -> bool:
 def differences(result: dict) -> list[dict]:
     return [
         {"joint": row["joint"], "quantity": row["quantity"], "role": cell.get("role"), "model": cell["model"], "config": cell["config"],
-         "ratio": cell["ratio"], "file": cell["file"], "where": cell["where"], "model_where": cell["model_where"]}
+         "ratio": cell["ratio"], "file": cell["file"], "where": cell["where"], "model_where": cell["model_where"],
+         **({"unbounded": cell["unbounded"]} if cell.get("unbounded") else {})}
         for row in result["joints"] for cell in row["values"] if cell["differs"]
     ]
 
@@ -907,7 +1025,7 @@ def lines(result: dict) -> list[str]:
     unstated: dict[tuple[str, str], int] = {}
     for row in result["joints"]:
         for cell in row["values"]:
-            if cell["model"] is None:  # nothing to compare against: counted below, not listed
+            if cell["model"] is None and not cell.get("unbounded"):  # nothing to compare against: counted below, not listed
                 if cell["config"] is not None:
                     unstated[(cell["file"], row["quantity"])] = unstated.get((cell["file"], row["quantity"]), 0) + 1
                 continue
@@ -917,7 +1035,8 @@ def lines(result: dict) -> list[str]:
             ratio = "" if cell["ratio"] is None else f"  ratio {cell['ratio']:.3f}"
             field_text = f"{cell['field']}, " if cell.get("role") and cell.get("field") else ""
             where = f" ({field_text}{cell['where']})" if cell["where"] else ""
-            out.append(f"  {mark:<8}{row['joint']} {_what(row['quantity'], cell.get('role'))}: {result['model']} {_num(cell['model'])}, "
+            stated = f"no limit ({cell['unbounded']})" if cell.get("unbounded") else _num(cell["model"])
+            out.append(f"  {mark:<8}{row['joint']} {_what(row['quantity'], cell.get('role'))}: {result['model']} {stated}, "
                        f"{cell['file']} {_num(cell['config'])}{where}{ratio}")
     if any(cell.get("kind") == "info" for row in result["joints"] for cell in row["values"]):
         out.append("info rows: a DC motor's peak torque (saturation_effort) is shown, not counted: a peak above the clip is by design.")

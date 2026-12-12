@@ -24,6 +24,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -262,9 +263,126 @@ def _limits_row(path: Path, root: Path, configs: list[Path], fmt: str) -> dict:
     return _attach_lines(_scrub([row], root), text, fmt)[0]
 
 
+def _one_digit_apart(a: float, b: float) -> bool:
+    """Two masses written alike but for one digit, and not close (2.2556 vs 0.2556 kg)."""
+    if a <= 0.0 or b <= 0.0 or max(a, b) / min(a, b) < 1.5:
+        return False
+    sa, sb = repr(float(a)), repr(float(b))
+    if "e" in sa or "e" in sb:
+        return False
+    (ia, fa), (ib, fb) = sa.split("."), sb.split(".")
+    width, places = max(len(ia), len(ib)), max(len(fa), len(fb))
+    da = ia.rjust(width, "0") + fa.ljust(places, "0")
+    db = ib.rjust(width, "0") + fb.ljust(places, "0")
+    return sum(x != y for x, y in zip(da, db)) == 1
+
+
+# Link names many different robots use (Piper and KUKA iiwa both have link1..link7): they do not make
+# two files siblings.
+_GENERIC_LINK = re.compile(r"^(base|world|root|link|body|frame|base_link|dummy|torso|chassis)?[_\- ]?\d*(_link)?$", re.IGNORECASE)
+
+
+def sibling_rows(reports: list[FileReport]) -> None:
+    """Gaps 6 + 8 (12 Dec 2026): a repo often holds one robot in several models (a URDF per simulator,
+    an MJCF). Files that share at least 3 link names, half of the smaller file's, are siblings; a shared
+    link whose masses are one digit apart (XLeRobot head_pan_link 2.2556 vs 0.2556 kg) is a typo in one
+    of them. Info only: which side is right is the maker's call. Calibrated on 158 sibling pairs in 82
+    reports: 2 hits, both that typo; different robots sharing link names (SO-100 / SO-101) give none.
+    Generic names (link6, base_link) do not count toward the share: Menagerie scanned as one folder paired
+    Piper with KUKA iiwa on link1..link6 until they were left out (676 pairs in 358 files, same 2 hits)."""
+    masses: dict[str, dict[str, float]] = {}
+    for report in reports:
+        if report.status != "checked":
+            continue
+        for row in report.rows:
+            if row.get("id") == "total_mass" and (row.get("measured") or {}).get("by_link_kg"):
+                masses[report.path] = row["measured"]["by_link_kg"]
+    if len(masses) < 2:
+        return
+    found: dict[str, list[tuple[str, list[dict]]]] = {}
+    names = sorted(masses)
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            named_a = {k for k in masses[a] if not _GENERIC_LINK.match(k)}
+            named_b = {k for k in masses[b] if not _GENERIC_LINK.match(k)}
+            if len(named_a & named_b) < 3 or len(named_a & named_b) < 0.5 * min(len(named_a), len(named_b)):
+                continue
+            shared = set(masses[a]) & set(masses[b])
+            typos = [link for link in sorted(shared) if _one_digit_apart(masses[a][link], masses[b][link])]
+            if typos:
+                found.setdefault(a, []).append((b, [{"link": k, "kg": masses[a][k], "other_kg": masses[b][k]} for k in typos]))
+                found.setdefault(b, []).append((a, [{"link": k, "kg": masses[b][k], "other_kg": masses[a][k]} for k in typos]))
+    for report in reports:
+        for other, links in found.get(report.path, []):
+            named = ", ".join(f"{e['link']} {e['kg']:g} kg here, {e['other_kg']:g} kg there" for e in links)
+            report.rows.append({
+                "id": "sibling_mass_typo", "status": "info",
+                "measured": {"other": other, "links": links},
+                "threshold": {"rule": "a link shared with another model of this robot in the repo has a mass one digit apart"},
+                "explanation": (f"{other} describes the same robot (shared link names), and {len(links)} link mass(es) are one digit "
+                                f"apart: {named}. One of the two is likely a typo. robocad-check {report.path} --compare {other} "
+                                "compares every link mass of the pair (and, for a URDF and an MJCF, the joints)."),
+            })
+
+
+LFS_HEAD = b"version https://git-lfs.github.com/spec/"
+LFS_MODEL_NOTE = "This file is a Git LFS pointer, not the model: run git lfs pull, then check again."
+
+
+def is_lfs_pointer(path: Path) -> bool:
+    """A Git LFS pointer: a small text file starting with the LFS spec line, left where the real file
+    should be when a repository is cloned without ``git lfs pull`` (12 Dec 2026)."""
+    try:
+        with open(path, "rb") as handle:
+            head = handle.read(len(LFS_HEAD))
+        return head == LFS_HEAD and path.stat().st_size < 1024
+    except OSError:
+        return False
+
+
+def lfs_note(files, root: Path) -> str:
+    """The note naming mesh files that are Git LFS pointers, or ""."""
+    pointers = sorted({rel(Path(f), root) for f in files if is_lfs_pointer(Path(f))})
+    if not pointers:
+        return ""
+    shown = ", ".join(pointers[:5]) + (f" and {len(pointers) - 5} more" if len(pointers) > 5 else "")
+    return (
+        f"{len(pointers)} mesh file(s) are Git LFS pointers, not meshes ({shown}): run git lfs pull, then check again. "
+        "Rows that size links from meshes could not read them."
+    )
+
+
+def _join(*notes: str) -> str:
+    return " ".join(n for n in notes if n)
+
+
+def _mjcf_mesh_files(sources: list[Path], root: Path) -> list[Path]:
+    """Mesh files the MJCF and the files it includes name, where MuJoCo would look for them."""
+    from robocad_check._vendor import mjcf_reader
+
+    found: list[Path] = []
+    main = sources[0] if sources else None
+    for source in sources:
+        try:
+            doc = mjcf_reader.read_mjcf(source)
+        except Exception:
+            continue
+        with mjcf_reader.mesh_root(root):
+            for asset in doc.meshes.values():
+                file = asset.get("file")
+                for base in dict.fromkeys([main, source]):
+                    where = mjcf_reader.mesh_path(base, doc, file) if file and base is not None else None
+                    if where is not None and where.is_file():
+                        found.append(where)
+                        break
+    return found
+
+
 def _check_file(path: Path, root: Path, mesh_roots: list[Path], *, compare: Path | None = None) -> FileReport | None:
     shown = rel(path, root)
     suffix = path.suffix.lower()
+    if suffix in MODEL_SUFFIXES and is_lfs_pointer(path):
+        return FileReport(shown, {".xml": "mjcf"}.get(suffix, suffix.lstrip(".")), "error", LFS_MODEL_NOTE)
     plugin = _plugins("robocad_check.readers").get(suffix)
     if plugin is not None:
         try:
@@ -554,6 +672,7 @@ def _check_urdf(path: Path, root: Path, mesh_roots: list[Path], shown: str, comp
         rows += strict_rows([path], root, URDF_LOADER)
     except Exception as exc:
         return FileReport(shown, "urdf", "error", f"checks crashed: {type(exc).__name__}: {exc}")
+    note = _join(note, lfs_note(info.resolved.values(), root))
     return FileReport(shown, "urdf", "checked", note, _attach_lines(_skip_when_unparsed(_scrub(rows, root)), text, "urdf"))
 
 
@@ -563,6 +682,91 @@ _XACRO_DROPS: dict[str, tuple] = {}
 
 def forget_xacro_drops() -> None:
     _XACRO_DROPS.clear()
+    _MJCF_INCLUDERS.clear()
+
+
+# One include map per root per run: for each file an MJCF under the root includes, the MJCFs that include it.
+_MJCF_INCLUDERS: dict[str, dict[str, list[Path]]] = {}
+
+
+def _mjcf_includers(root: Path) -> dict[str, list[Path]]:
+    key = str(root.resolve())
+    if key not in _MJCF_INCLUDERS:
+        found: dict[str, list[Path]] = {}
+        for path in _walk(root):
+            if path.suffix.lower() not in (".xml", ".mjcf") or root_tag(path) != "mujoco":
+                continue
+            try:
+                tree = ET.parse(str(path)).getroot()
+            except Exception:
+                continue
+            for element in tree.iter("include"):
+                parts = meshes._lexical_parts(element.get("file") or "")
+                if parts:
+                    found.setdefault(_same_file(path.parent.joinpath(*parts)), []).append(path)
+        _MJCF_INCLUDERS[key] = found
+    return _MJCF_INCLUDERS[key]
+
+
+def _same_file(path: Path) -> str:
+    return os.path.normcase(os.path.normpath(str(path.resolve())))
+
+
+def _mjcf_compiles(path: Path, root: Path, mesh_roots: list[Path]) -> bool:
+    import mujoco
+
+    if mjcf_unsafe_paths(path, root, mesh_roots):
+        return False
+    try:
+        mujoco.MjModel.from_xml_path(str(path))
+    except Exception:
+        return False
+    return True
+
+
+def _meshes_resolve_from(path: Path, includer: Path, root: Path) -> bool:
+    """True when the MJCF at ``path`` names mesh files missing beside it that are all found when its
+    meshdir is read from ``includer``'s folder, as MuJoCo reads it when ``includer`` includes it."""
+    from robocad_check._vendor import mjcf_reader
+
+    doc = mjcf_reader.read_mjcf(path)
+    if doc.error or doc.unsupported:
+        return False
+    with mjcf_reader.mesh_root(root):
+        files = [asset.get("file") for asset in doc.meshes.values() if asset.get("file")]
+        missing = [f for f in files if (where := mjcf_reader.mesh_path(path, doc, f)) is None or not where.is_file()]
+        return bool(missing) and all((there := mjcf_reader.mesh_path(includer, doc, f)) is not None and there.is_file() for f in missing)
+
+
+def mjcf_fragment(path: Path, root: Path, mesh_roots: list[Path]) -> str | None:
+    """The note for an MJCF written to be included: it does not compile on its own because its mesh
+    files resolve only from an including file's folder (ability-hand-api's hands/*.xml, meshdir="./assets",
+    12 Dec 2026). The includer is a file under the root that includes it, or one that includes a file
+    beside it. None otherwise: the file is checked as usual (a failure for any other reason shows)."""
+    table = _mjcf_includers(root)
+    direct = table.get(_same_file(path), [])
+    folder = _same_file(path.parent)
+    beside = [g for target, gs in table.items() if os.path.dirname(target) == folder for g in gs if g not in direct]
+    if not direct and not beside:
+        return None
+    try:
+        import mujoco  # noqa: F401
+    except Exception:
+        return None
+    if mjcf_unsafe_paths(path, root, mesh_roots):
+        return None  # a file naming paths outside the repository is never skipped: its unsafe row shows
+    if _mjcf_compiles(path, root, mesh_roots):
+        return None
+    for includer in [*sorted(direct), *sorted(set(beside))]:
+        if _meshes_resolve_from(path, includer, root) and _mjcf_compiles(includer, root, mesh_roots):
+            shown = rel(includer, root)
+            if includer in direct:
+                return f"Included by {shown}, and checked through it: its mesh files resolve from that file's folder, so on its own MuJoCo does not find them."
+            return (
+                f"Written to be included, as its neighbours are by {shown}: its mesh files resolve from that file's folder, "
+                "so on its own MuJoCo does not find them. Include it from a scene to check it."
+            )
+    return None
 
 
 def _xacro_drop(root: Path):
@@ -574,6 +778,24 @@ def _xacro_drop(root: Path):
         candidates = {name for name in drop.keys() if name.lower().endswith(".xacro")}
         _XACRO_DROPS[key] = (drop, candidates, set(xe.xacro_entries(drop)))
     return _XACRO_DROPS[key]
+
+
+_UNDECLARED_ARG = re.compile(r"Undefined substitution argument (\S+)")
+
+
+def xacro_reason(reason: str) -> str:
+    """A refusal reason a reader can act on. A launch argument the file reads but never declares is
+    passed by a ROS launch file on the xacro command line; say so and how to check it (12 Dec 2026,
+    grand_tour_box box_calibrated.urdf.xacro)."""
+    found = _UNDECLARED_ARG.search(reason)
+    if not found:
+        return reason
+    name = found.group(1)
+    return (
+        f"it reads the launch argument {name} ($(arg {name})), which no file it includes declares with "
+        f'<xacro:arg name="{name}" default="...">. A ROS launch file passes it on the xacro command line '
+        f"({name}:=value). Declare it with a default, or check the file the launch file builds."
+    )
 
 
 XACRO_NOTE = "Expanded from xacro in Python, as the website expands it."
@@ -594,7 +816,7 @@ def _check_xacro(path: Path, root: Path, mesh_roots: list[Path], shown: str, com
     try:
         expanded = xe.expand_files(drop, shown)
     except xe.XacroRefused as exc:
-        return FileReport(shown, "xacro", "error", f"Not expanded, so not checked: {exc.reason}")
+        return FileReport(shown, "xacro", "error", f"Not expanded, so not checked: {xacro_reason(exc.reason)}")
     except Exception as exc:
         return FileReport(shown, "xacro", "error", f"xacro expansion crashed: {type(exc).__name__}: {exc}")
     try:
@@ -631,6 +853,7 @@ def _check_xacro(path: Path, root: Path, mesh_roots: list[Path], shown: str, com
     except Exception as exc:
         return FileReport(shown, "xacro", "error", f"checks crashed: {type(exc).__name__}: {exc}")
     source = path.read_text(encoding="utf-8", errors="replace")
+    note = _join(note, lfs_note(info.resolved.values(), root))
     return FileReport(shown, "xacro", "checked", note, _attach_lines(_skip_when_unparsed(_scrub(rows, root)), source, "urdf"))
 
 
@@ -825,8 +1048,39 @@ def _takes_root(v2) -> bool:
     return "root" in inspect.signature(v2.checks).parameters
 
 
+_SCHEMA = re.compile(r"Schema violation: unrecognized (attribute|element):?\s*'?([^'\n]*)'?")
+
+
+def mujoco_version_rows(rows: list[dict]) -> list[dict]:
+    """Label a failed MJCF parse that MuJoCo's schema refused: the attribute or element is a typo, or
+    belongs to another MuJoCo release (``<option apirate>`` was dropped), 12 Dec 2026."""
+    try:
+        import mujoco
+
+        version = mujoco.__version__
+    except Exception:
+        return rows
+    out = []
+    for row in rows:
+        error = str(row.get("measured", {}).get("error", "")) if row.get("id") == "parse" else ""
+        found = _SCHEMA.search(error) if row.get("status") == "fail" else None
+        if found:
+            kind, name = found.group(1), found.group(2).strip()
+            row = {
+                **row,
+                "measured": {**row["measured"], "mujoco_version": version},
+                "explanation": f"{row['explanation']} MuJoCo {version} does not know the {kind} '{name}': a typo, or the file was "
+                "written for another MuJoCo version. Check with the MuJoCo version the project names.",
+            }
+        out.append(row)
+    return out
+
+
 def _check_mjcf(path: Path, root: Path, mesh_roots: list[Path], shown: str, compare: Path | None = None) -> FileReport:
     rejected = mjcf_unsafe_paths(path, root, mesh_roots)
+    fragment = None if rejected else mjcf_fragment(path, root, mesh_roots)
+    if fragment is not None:
+        return FileReport(shown, "mjcf", "skipped", fragment)
     screened = [source for source, _tree in _mjcf_tree(path, root, [root, *mesh_roots], {})]
     strict = strict_rows(screened or [path], root, MJCF_LOADER)
     if rejected:
@@ -843,11 +1097,12 @@ def _check_mjcf(path: Path, root: Path, mesh_roots: list[Path], shown: str, comp
         # sizes bodies from their geoms; meshes resolve under the compiler's meshdir, which may climb
         # (``../meshes``) as far as the repository root that mjcf_unsafe_paths screened against.
         rows = v2.checks(path, compare_path=compare, root=root) if _takes_root(v2) else v2.checks(path, compare_path=compare)
-        rows = [*rows, *strict]
+        rows = mujoco_version_rows([*rows, *strict])
     except Exception as exc:
         return FileReport(shown, "mjcf", "error", f"checks crashed: {type(exc).__name__}: {exc}")
     text = path.read_text(encoding="utf-8", errors="replace")
-    return FileReport(shown, "mjcf", "checked", "", _attach_lines(_skip_when_unparsed(_scrub(rows, root)), text, "mjcf"))
+    note = lfs_note(_mjcf_mesh_files(screened or [path], root), root)
+    return FileReport(shown, "mjcf", "checked", note, _attach_lines(_skip_when_unparsed(_scrub(rows, root)), text, "mjcf"))
 
 
 def engine_hashes() -> dict:
