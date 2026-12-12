@@ -6,7 +6,9 @@ Shipped (``ORDER``):
   so as written it has no range (a fixed joint written as a moving one, or a range never filled in).
   The joint is actuated (effort > 0), or left at the all-zero exporter default (lower, upper, effort
   and velocity all 0, no ``<mimic>``; AlohaMini, liyiteng/AlohaMini#20, 8 Dec). MuJoCo drops equal
-  limits on import and reads the joint as unlimited (3.11.0, checked 8 Dec).
+  limits on import and reads the joint as unlimited (3.11.0, checked 8 Dec). A joint that states a
+  real range is examined whatever its effort (12 Dec: a hand with effort 0 on every joint was
+  skipped though every range was read), so the row is pass there, not skipped.
 * ``inertia_placeholder`` - (a) a link with mass <= 0 that still states a non-zero tensor; (b) a link
   above 1 g that names a visual mesh and whose tensor is a round placeholder: products zero, the
   three diagonal terms equal, and that value a power of ten no larger than 1e-2.
@@ -27,7 +29,9 @@ Thresholds (the spec leaves them to the builder; set on the R5 scan, no held-out
 
 * zero range: ``|upper - lower| <= 1e-9`` on actuated revolute and prismatic joints that state both
   bounds, plus joints at the all-zero default (``lower = upper = effort = velocity = 0``) that have no
-  ``<mimic>`` child. The default is read from the raw XML (``urdf_frames``), because the frozen reader
+  ``<mimic>`` child. A joint whose stated range is wider than that, with an effort stated (any value,
+  0 included), counts as examined and can only pass; a passive joint (effort 0) with equal limits off
+  the default is the "no limit" habit and is not judged. The default is read from the raw XML (``urdf_frames``), because the frozen reader
   does not see ``<mimic>``. A ``<limit>`` with no ``lower`` / ``upper`` is the ``limits`` row's finding,
   not this one. The MJCF reader keeps no effort, so on MJCF this row is skipped.
 * placeholder (a) is mass <= 0 only. The spec also named masses under ``mass_tiny``; a small real
@@ -83,33 +87,43 @@ def check_limits_zero_range(model: RobotModel, mimic: frozenset[str] = frozenset
     threshold = {
         "rule": (
             "upper - lower > 1e-9 on every revolute or prismatic joint that states both limits and is actuated "
-            "(effort > 0) or left at the all-zero default (lower, upper, effort, velocity = 0, no mimic)"
+            "(effort > 0) or left at the all-zero default (lower, upper, effort, velocity = 0, no mimic); "
+            "joints that state a wider range and an effort are examined too and pass"
         ),
         "source": "a joint with equal limits has no range as written",
     }
     examined = 0
+    unjudged = 0
     zero: list[str] = []
     all_zero: list[str] = []
     actuated_zero = False
     for joint in model.joints:
         if joint.kind not in ("revolute", "prismatic") or joint.lower is None or joint.upper is None:
             continue
+        has_range = abs(joint.upper - joint.lower) > RANGE_TOL
+        effort_stated = joint.effort is not None and math.isfinite(joint.effort)
         default = _all_zero_default(joint)
+        if has_range:
+            # Can only pass. Needs a stated effort so the MJCF reader (no effort) stays skipped.
+            if effort_stated:
+                examined += 1
+            continue
         if default:
             if joint.name in mimic:
                 continue
-        elif joint.effort is None or not math.isfinite(joint.effort) or joint.effort <= 0.0:
+        elif not effort_stated or joint.effort <= 0.0:
+            if effort_stated:
+                unjudged += 1
             continue
         examined += 1
-        if abs(joint.upper - joint.lower) <= RANGE_TOL:
-            zero.append(joint.name)
-            if default:
-                all_zero.append(joint.name)
-            else:
-                actuated_zero = True
+        zero.append(joint.name)
+        if default:
+            all_zero.append(joint.name)
+        else:
+            actuated_zero = True
     measured = {"examined": examined, "joints": zero, "all_zero": all_zero}
     if examined == 0:
-        return _result("limits_zero_range", "skipped", measured, threshold, "No actuated revolute or prismatic joint states both limits, so zero ranges were not checked.")
+        return _result("limits_zero_range", "skipped", measured, threshold, "No revolute or prismatic joint states both limits and an effort, so zero ranges were not checked.")
     if actuated_zero:
         return _result(
             "limits_zero_range",
@@ -126,7 +140,10 @@ def check_limits_zero_range(model: RobotModel, mimic: frozenset[str] = frozenset
             threshold,
             f"{len(all_zero)} joint(s): every limit value is 0, which is the exporter default, so as written they have no range (MuJoCo instead drops equal limits and lets them move freely). If the joint moves, give it its range, effort and velocity from the design; if it is passive and swings freely, make it continuous; if it should not move, make it fixed.",
         )
-    return _result("limits_zero_range", "pass", measured, threshold, "Every actuated revolute or prismatic joint that states its limits has room to move.")
+    text = f"All {examined} revolute or prismatic joint(s) checked have room to move between their stated limits."
+    if unjudged:
+        text += f" {unjudged} passive joint(s) (effort 0) state equal limits, often meant as no limit; not judged."
+    return _result("limits_zero_range", "pass", measured, threshold, text)
 
 
 # ------------------------------------------------------------------------------------------------
