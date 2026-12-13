@@ -328,6 +328,10 @@ class Reader:
                     items = self.fold(module, it, env, 1)
                     if not isinstance(items, list):
                         return None
+                # Check the cap before building: nested ``for`` clauses multiply, so the product could be
+                # huge long before the per-clause spend below runs (security review, 13 Dec 2026).
+                if self._budget < 0 or len(nxt) + len(items) > MAX_ITEMS or len(nxt) + len(items) > self._budget:
+                    return None
                 for item in items:
                     if isinstance(gen.target, ast.Name):
                         nxt.append({**env, gen.target.id: item})
