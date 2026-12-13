@@ -381,7 +381,10 @@ def correct_rows(rows: list[dict], path: str | Path) -> list[dict]:
         else:
             rows = [correct_inertia_row(row, model, frames) if row["id"] in INERTIA_ROWS else row for row in rows]
         root = bare_root(model)
-        if root is None:
+        # 0.1.15: only a root the mass_nonpositive row itself exempts (no inertial, or one fixed child),
+        # so the note's "exempts it the same way" holds in the same report. 0.1.14 took any bare root.
+        mass = next((row for row in rows if row["id"] == "mass_nonpositive"), None)
+        if root is None or mass is None or root not in (mass.get("measured") or {}).get("exempt_root", []):
             return rows
         return [exempt_bare_root(row, model, root) if row["id"] in ("inertia_pd", "inertia_zeroish") else row for row in rows]
     model = tier1.load_mjcf(path)
