@@ -55,6 +55,8 @@ __all__ = ["XacroRefused", "Expanded", "expand", "expand_detail", "expand_files"
 
 MAX_CLONES = 300_000
 MAX_EVALUATIONS = 300_000
+MAX_ATTRIBUTE_CHARS = 20_000  # text holding ${...} or $(...)
+MAX_EXPRESSION_CHARS = 4_000  # one ${...} or $(...); the longest seen in robot repositories is about 600
 # The browser stops after 8 s. Python runs the same steps several times slower, so the wall-clock
 # budget here is longer; the clone and evaluation counts (the same as the browser's) stop a runaway.
 BUDGET_S = 60.0
@@ -456,6 +458,18 @@ class _Instr:
     def __init__(self, type_, value=None):
         self.type = type_
         self.value = value if value is not None else 0
+
+
+# URDF elements are never macro calls without the xacro: prefix. ROS 1 xacro still calls an unprefixed macro,
+# but a plain <link> beside a macro named "link" is the URDF link (HEBI hebi_description kits, 14 Dec 2026:
+# every kit failed "undefined variable: null" when <link name="base_link"/> ran the link macro).
+URDF_ELEMENTS = frozenset({
+    "robot", "link", "joint", "inertial", "origin", "mass", "inertia", "visual", "collision", "geometry",
+    "box", "cylinder", "sphere", "capsule", "mesh", "material", "color", "texture", "parent", "child",
+    "axis", "calibration", "dynamics", "limit", "mimic", "safety_controller", "transmission", "actuator",
+    "hardwareInterface", "mechanicalReduction", "gazebo", "plugin", "sensor", "ros2_control", "hardware",
+    "param", "state_interface", "command_interface",
+})
 
 
 class _ExprEval:
@@ -1553,6 +1567,7 @@ def _needs_python(contents: str) -> bool:
         or re.search(r"\bload_yaml\b", bare, re.A)
         or re.search(r"(?:[A-Za-z_]\w*|['\"\])])\s*\.\s*[A-Za-z_]", bare, re.A)
         or re.search(r"[\w\])'\"]\s*\[", bare, re.A)
+        or re.search(r"(?:^|[^\w\])'\"\s])\s*\[", bare, re.A)  # a list literal: ${[]}, ${limits == []}
     )
 
 
@@ -1794,6 +1809,14 @@ class _PyParser:
             inner = self.ternary()
             self.need("op", ")")
             return inner
+        if self.take("op", "["):  # a list literal (0.1.14: HEBI actuator.xacro limits:=${[]})
+            items: list = []
+            while not self.is_("op", "]"):
+                items.append(self.ternary())
+                if not self.take("op", ","):
+                    break
+            self.need("op", "]")
+            return _PyNode("list", tok[2], self.end(), items=items)
         self.fail()
 
 
@@ -1830,6 +1853,36 @@ def _py_truth(value) -> bool:
     if isinstance(value, (_PyList, _PyDict)):
         return len(value) > 0
     return True
+
+
+PY_LIST_MAX = 10_000  # pieces one .split() may make
+_PY_FLOAT_TEXT = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?\Z|[+-]?(?:inf|infinity|nan)\Z", re.I | re.A)
+_PY_INT_TEXT = re.compile(r"[+-]?\d+\Z", re.A)
+
+
+def _py_number(value, kind: str, whole: str):
+    """float(x) / int(x) inside map(): a number stays a number, text is read as Python reads it."""
+    if _is_num(value) and not isinstance(value, bool):
+        return float(value) if kind == "float" else float(math.trunc(value))
+    if isinstance(value, str):
+        text = value.strip()
+        if kind == "float" and _PY_FLOAT_TEXT.match(text):
+            return float(text)
+        if kind == "int" and _PY_INT_TEXT.match(text):
+            return float(int(text))
+    raise _JSError(f'"{whole}": {kind}() cannot read {_show(_js_str(value))[:40]!r}.')
+
+
+def _py_equal(a, b) -> bool:
+    """Python == for the lists and dicts built here: same length and equal items; a container is never
+    equal to text or a number."""
+    if isinstance(a, _PyList) and isinstance(b, _PyList):
+        return len(a) == len(b) and all(_py_equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, _PyDict) and isinstance(b, _PyDict):
+        return a.keys() == b.keys() and all(_py_equal(a[key], b[key]) for key in a)
+    if _is_container(a) or _is_container(b):
+        return False
+    return bool(_BINARY["=="](a, b))
 
 
 def _py_key(value) -> str:
@@ -1918,6 +1971,34 @@ class _Python:
             if path.strip() == "":
                 raise _JSError("it calls xacro.load_yaml with an empty file name.")
             return self.load_yaml(path)
+        if fn.k == "attr" and fn.name == "split" and not node.kw and len(node.args) <= 1:
+            # str.split() / str.split(sep) (HEBI rigid_body.xacro com_trans.split(' ')): at most
+            # PY_LIST_MAX pieces, each a slice of text the file already holds.
+            text = self.run(fn.obj, src)
+            sep = self.run(node.args[0], src) if node.args else None
+            if not isinstance(text, str) or (sep is not None and (not isinstance(sep, str) or sep == "")):
+                raise _JSError(f'"{whole}": .split() is read on text, with no separator or a text one.')
+            pieces = text.split(sep, PY_LIST_MAX) if sep is not None else text.split(None, PY_LIST_MAX)
+            if len(pieces) > PY_LIST_MAX:
+                raise _JSError(f'"{whole}" makes more than {PY_LIST_MAX} pieces.')
+            return _PyList(pieces)
+        if fn.k == "name" and fn.id == "map" and not node.kw and len(node.args) == 2 and node.args[0].k == "name" and node.args[0].id in ("float", "int"):
+            items = self.run(node.args[1], src)
+            if not isinstance(items, _PyList):
+                raise _JSError(f'"{whole}": map() is read over a list.')
+            return _PyList(_py_number(item, node.args[0].id, whole) for item in items)
+        if fn.k == "name" and fn.id == "list" and not node.kw and len(node.args) == 1:
+            items = self.run(node.args[0], src)
+            if not isinstance(items, _PyList):
+                raise _JSError(f'"{whole}": list() is read on a list.')
+            return _PyList(items)
+        if fn.k == "attr" and fn.name in ("startswith", "endswith") and not node.kw and len(node.args) == 1:
+            # str.startswith / str.endswith with one text argument (HEBI bracket.xacro
+            # type.endswith('RightOutside')): a yes/no, nothing is built from the text.
+            text, part = self.run(fn.obj, src), self.run(node.args[0], src)
+            if not isinstance(text, str) or not isinstance(part, str):
+                raise _JSError(f'"{whole}": .{fn.name}() is read on text with one text argument.')
+            return text.startswith(part) if fn.name == "startswith" else text.endswith(part)
         if name is not None and fn.k == "name" and name != "__read_property__" and name in self.functions and not node.kw:
             return self.functions[name](*[self.plain(a) for a in args()])
         called = f".{fn.name}" if fn.k == "attr" else fn.id if fn.k == "name" else self.text(fn, src)
@@ -1942,6 +2023,8 @@ class _Python:
             return self.lookup(self.run(node.obj, src), self.run(node.key, src), self.text(node.obj, src))
         if k == "call":
             return self.call(node, src)
+        if k == "list":
+            return _PyList(self.run(item, src) for item in node.items)
         if k == "unary":
             return _UNARY[node.op](self.plain(self.run(node.x, src)))
         if k == "bin":
@@ -1970,6 +2053,8 @@ class _Python:
                     else:
                         inside = bool(_in_operator(self.plain(left), right))
                     ok = inside if op == "in" else not inside
+                elif op in ("==", "!=") and (_is_container(left) or _is_container(right)):
+                    ok = _py_equal(left, right) == (op == "==")
                 else:
                     ok = bool(_BINARY[op](self.plain(left), self.plain(right)))
                 if not ok:
@@ -2348,6 +2433,7 @@ class _Expansion:
         self.evaluations = 0
         self.started = time.perf_counter()
         self.expressions = _Expressions()
+        self.included_ns: dict[str, str] = {}
         self.global_props = _PropSet({"True": 1.0, "False": 0.0})
         self.global_props.parent = self.global_props
         self.global_macros: dict = _PropSet()
@@ -2485,12 +2571,18 @@ class _Expansion:
     def unpack(self, text, properties: _PropSet, stack: list):
         if not isinstance(text, str):
             return text
+        if len(text) > MAX_ATTRIBUTE_CHARS and "$" in text:
+            # _SPLIT scans to the end of the text from every unclosed $( or ${ (quadratic time)
+            raise _JSError(f"an attribute over {MAX_ATTRIBUTE_CHARS} characters with $ in it is not read.")
         tokens = [t for t in _SPLIT.split(text) if t]
         res: list = []
         for match in tokens:
             if not _EVALUABLE.match(match) or match.startswith("$$"):
                 res.append(match)
                 continue
+            if len(match) > MAX_EXPRESSION_CHARS:
+                # the dictionary-accessor patterns below scan a run of brackets in quadratic time
+                raise _JSError(f"an expression over {MAX_EXPRESSION_CHARS} characters is not read.")
             is_rospack = match.startswith("$(")
             contents = self.unpack(match[2:-1], properties, stack)
             original = contents  # RoboCAD-web: the text before the dictionary-accessor rewrite
@@ -2652,17 +2744,25 @@ class _Expansion:
             previous = self.working
             self.working = _url_base(path)
             content = self.load_include(path)
+            # xmlns:* on the included file's root (Drake's iiwa14.xacro declares xmlns:drake there): xacro
+            # keeps those declarations on the output root, or a drake:gear_ratio tag has an unbound prefix.
+            for key, value in list(content.document_element.attributes):
+                if key.startswith("xmlns:") and key != "xmlns:xacro":
+                    self.included_ns.setdefault(key, value)
             for child in list(content.document_element.child_nodes):
                 self.process(child, properties, macros, results)
             self.working = previous
             return
         if tag == "xacro:arg":
             name = node.get_attribute("name")
-            self.argument_defaults[_js_str(name)] = self.evaluate_attribute(node.get_attribute("default"), properties, True)
+            # the first declaration wins, as in ROS xacro (an included kit's default="" does not undo the
+            # including file's default="arm/": HEBI rosie.urdf.xacro, 14 Dec 2026)
+            if _js_str(name) not in self.argument_defaults:
+                self.argument_defaults[_js_str(name)] = self.evaluate_attribute(node.get_attribute("default"), properties, True)
             return
         if tag in ("xacro:attribute", "xacro:element"):
             raise _JSError(f"XacroParser: {tag} tags not supported.")
-        if tag.startswith("xacro:") or tag in macros:
+        if tag.startswith("xacro:") or (tag in macros and tag not in URDF_ELEMENTS):
             self.remove_end_comments(results)
             self.evaluate_macro(node, properties, macros, results)
             return
@@ -2771,6 +2871,9 @@ class _Expansion:
             root = out[0]
             if isinstance(root, _Element):
                 root.remove_attribute("xmlns:xacro")
+                for key, value in self.included_ns.items():
+                    if not root.has_attribute(key):
+                        root.set_attribute(key, value)
             result.child_nodes.append(root)
         return result
 

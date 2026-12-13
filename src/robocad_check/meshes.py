@@ -69,6 +69,12 @@ class MeshInfo:
     # The frame-shift fixer's gate: tier1_boxes plus the same collision fallback (what com_boxes held
     # before 10 Dec 2026). Kept as it was; the gate is not part of the com_outside fix.
     frame_boxes: dict[str, tuple] = field(default_factory=dict)
+    # com_outside second reading (0.1.14): for a link judged by its visual box, the box around its
+    # collision meshes, and each link's stated COM. A COM inside the collision box is not flagged when
+    # only the visual sits elsewhere (Waveshare RoArm web_app URDF: visuals turned -90 deg about X for a
+    # web viewer, collision and inertial in the link frame, 14 Dec 2026).
+    com_collision_boxes: dict[str, tuple] = field(default_factory=dict)
+    coms: dict[str, tuple] = field(default_factory=dict)
     # Unexpanded $(find pkg) references (as written) whose file was not found and whose package could
     # not be placed: reference -> package name. Never in ``resolved`` or ``rejected``.
     unresolved_packages: dict[str, str] = field(default_factory=dict)
@@ -313,6 +319,13 @@ def measure(model: Path, extra_module, roots: list[Path], repo_root: Path, *, te
     for link in tree.findall("link"):
         name = link.get("name") or ""
         placed = None
+        origin = link.find("inertial/origin")
+        try:
+            com = tuple(float(v) for v in (origin.get("xyz") if origin is not None and origin.get("xyz") else "0 0 0").split())
+            if len(com) == 3:
+                info.coms[name] = com
+        except ValueError:
+            pass
         visuals = link.findall("visual")
         measured_visuals = 0  # visuals that are a mesh whose box was read
         for index, visual in enumerate(visuals):
@@ -354,6 +367,9 @@ def measure(model: Path, extra_module, roots: list[Path], repo_root: Path, *, te
             info.extra_boxes[name] = (placed[0], placed[1], diagonal)
             if measured_visuals == len(visuals):
                 com_placed[name] = (placed[0], placed[1], diagonal)
+                collision_box = _collision_box(link, model, roots, repo_root, drop_root, box_of, extra_module, find_packages)
+                if collision_box is not None:
+                    info.com_collision_boxes[name] = collision_box
         else:
             fallback = _collision_box(link, model, roots, repo_root, drop_root, box_of, extra_module, find_packages)
             if fallback is not None:
@@ -395,3 +411,35 @@ def _collision_box(link, model, roots, repo_root, drop_root, box_of, extra_modul
     if placed is None:
         return None
     return (placed[0], placed[1], extra_module._diagonal(placed))
+
+
+COLLISION_NOTE = ("Not flagged, the COM lies inside the link's collision box (within the same 10% tolerance); "
+                  "only its visual is placed elsewhere: {names}.")
+
+
+def com_collision_row(rows: list[dict], info: MeshInfo) -> list[dict]:
+    """Drop from a ``com_outside`` warn every link whose COM lies inside its collision box, using the
+    frozen rule's tolerance (10% of that box's diagonal). Only ever removes a flag."""
+    out = []
+    for row in rows:
+        if row.get("id") != "com_outside" or row.get("status") != "warn":
+            out.append(row)
+            continue
+        keep, cleared = [], []
+        for item in row["measured"].get("outside", []):
+            box, com = info.com_collision_boxes.get(item["link"]), info.coms.get(item["link"])
+            if box is not None and com is not None:
+                low, high, diagonal = box
+                excess = max(low[i] - com[i] if com[i] < low[i] else com[i] - high[i] if com[i] > high[i] else 0.0 for i in range(3))
+                if excess <= 0.10 * diagonal:
+                    cleared.append(item["link"])
+                    continue
+            keep.append(item)
+        if not cleared:
+            out.append(row)
+            continue
+        measured = {**row["measured"], "outside": keep, "inside_collision": cleared}
+        explanation = ("COM outside the link mesh box" if keep else "Every COM lies inside its link's mesh box or collision box.")
+        out.append({**row, "status": "warn" if keep else "pass", "measured": measured,
+                    "explanation": f"{explanation} {COLLISION_NOTE.format(names=', '.join(cleared))}"})
+    return out

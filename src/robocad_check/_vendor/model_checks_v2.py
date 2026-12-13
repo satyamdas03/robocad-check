@@ -299,6 +299,48 @@ def correct_inertia_row(row: dict, model: tier1.RobotModel, frames: list[str] | 
 
 INERTIA_ROWS = ("inertia_pd", "inertia_zeroish", "inertia_triangle")
 
+ROOT_NOTE = ("Exempt: the root link {name} states mass 0 and a zero tensor, so it states nothing; a loader "
+             "takes it as the fixed base, and mass_nonpositive exempts it the same way.")
+
+
+def bare_root(model: tier1.RobotModel) -> str | None:
+    """The URDF root link when its <inertial> states mass 0 and every tensor term 0 (TriFinger Pro
+    ``base_link``, "add inertial to suppress warning", 14 Dec 2026), else None."""
+    root = tier1._tree_root(model)
+    link = model.links.get(root) if root else None
+    if link is None or not link.has_inertial or link.mass_kg != 0.0:
+        return None
+    if any(v != 0.0 for v in (*link.inertia_diag, *link.inertia_offdiag)):
+        return None
+    return root
+
+
+def exempt_bare_root(row: dict, model: tier1.RobotModel, root: str) -> dict:
+    """Re-run ``inertia_pd`` / ``inertia_zeroish`` with the bare root read as stating no inertial (and
+    the welded frames the row already exempts). Unchanged rows come back as they were."""
+    if row["status"] == "pass":
+        return row
+    check = {"inertia_pd": tier1.check_inertia_pd, "inertia_zeroish": tier1.check_inertia_zeroish}[row["id"]]
+    bare = copy.deepcopy(model)
+    for name in [root, *row["measured"].get("exempt_welded_frames", [])]:
+        if name in bare.links:
+            bare.links[name].has_inertial = False
+    result = check(bare)
+    if result.status == row["status"]:
+        flagged = {k: v for k, v in result.measured.items() if isinstance(v, list)}
+        before = {k: v for k, v in row["measured"].items() if isinstance(v, list) and k != "exempt_welded_frames"}
+        if flagged == before:
+            return row
+    measured = dict(result.measured)
+    if row["measured"].get("exempt_welded_frames"):
+        measured["exempt_welded_frames"] = row["measured"]["exempt_welded_frames"]
+    measured["exempt_root"] = [root]
+    measured["tier1_status"] = row["measured"].get("tier1_status", row["status"])
+    frames = row["measured"].get("exempt_welded_frames") or []
+    frame_note = f" {FRAME_NOTE_URDF.format(names=', '.join(frames))}" if frames else ""
+    explanation = f"{result.explanation}{frame_note} {ROOT_NOTE.format(name=root)}"
+    return {"id": row["id"], "status": result.status, "measured": measured, "threshold": result.threshold, "explanation": explanation}
+
 
 def check_inertia_triangle(model: tier1.RobotModel):
     """The frozen ``inertia_triangle``, judged on the principal moments when the tensor has products of
@@ -335,8 +377,13 @@ def correct_rows(rows: list[dict], path: str | Path) -> list[dict]:
         frames = welded_frames(model, urdf_welded(model))
         rows = [word_mass_nonpositive(row, model) for row in rows]
         if not frames:
-            return [correct_inertia_row(row, model) if row["id"] == "inertia_triangle" else row for row in rows]
-        return [correct_inertia_row(row, model, frames) if row["id"] in INERTIA_ROWS else row for row in rows]
+            rows = [correct_inertia_row(row, model) if row["id"] == "inertia_triangle" else row for row in rows]
+        else:
+            rows = [correct_inertia_row(row, model, frames) if row["id"] in INERTIA_ROWS else row for row in rows]
+        root = bare_root(model)
+        if root is None:
+            return rows
+        return [exempt_bare_root(row, model, root) if row["id"] in ("inertia_pd", "inertia_zeroish") else row for row in rows]
     model = tier1.load_mjcf(path)
     if model.parse_error:
         return rows

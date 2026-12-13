@@ -352,6 +352,33 @@ def lfs_note(files, root: Path) -> str:
     )
 
 
+SYMLINK_NOTE = ("This file is a Git symlink checked out as a one-line text file (Git without symlink support, "
+                "as on Windows by default). It points at {target}, which is checked on its own.")
+
+
+def symlink_stand_in(path: Path, root: Path) -> str | None:
+    """The target a Git symlink stand-in names, as written, or None. A stand-in is what Git writes for a
+    symlink when ``core.symlinks`` is off: a small file whose whole text is the link target, with no
+    newline. Only a target that is a file inside ``root`` counts (AUBO aubo_description: 669 of them,
+    ``urdf/aubo_C3_10.urdf`` holding ``aubo_C3.urdf``, each reported as a parse failure, 14 Dec 2026)."""
+    try:
+        if path.is_symlink() or path.stat().st_size > 260:
+            return None
+        text = path.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not text or text != text.strip() or any(c in text for c in "<>\n\r\t\0\"'") or ":" in text:
+        return None
+    target = (path.parent / text).resolve()
+    try:
+        target.relative_to(root.resolve())
+    except ValueError:
+        return None
+    if not target.is_file() or target == path.resolve():
+        return None
+    return text
+
+
 def _join(*notes: str) -> str:
     return " ".join(n for n in notes if n)
 
@@ -383,6 +410,9 @@ def _check_file(path: Path, root: Path, mesh_roots: list[Path], *, compare: Path
     suffix = path.suffix.lower()
     if suffix in MODEL_SUFFIXES and is_lfs_pointer(path):
         return FileReport(shown, {".xml": "mjcf"}.get(suffix, suffix.lstrip(".")), "error", LFS_MODEL_NOTE)
+    target = symlink_stand_in(path, root)
+    if target is not None:
+        return FileReport(shown, {".xml": "mjcf"}.get(suffix, suffix.lstrip(".")), "skipped", SYMLINK_NOTE.format(target=target))
     plugin = _plugins("robocad_check.readers").get(suffix)
     if plugin is not None:
         try:
@@ -691,7 +721,7 @@ def _check_urdf(path: Path, root: Path, mesh_roots: list[Path], shown: str, comp
             extra_mesh_boxes=info.extra_boxes or None,
             compare_path=compare,
         )
-        rows = package_rows(rows, info.unresolved_packages)
+        rows = meshes.com_collision_row(package_rows(rows, info.unresolved_packages), info)
         if info.rejected:
             rows.append(unsafe_row(info.rejected))
         rows += strict_rows([path], root, URDF_LOADER)
@@ -873,6 +903,7 @@ def _check_xacro(path: Path, root: Path, mesh_roots: list[Path], shown: str, com
             extra_mesh_boxes=info.extra_boxes or None,
             compare_path=compare,
         )
+        rows = meshes.com_collision_row(rows, info)
         if info.rejected:
             rows.append(unsafe_row(info.rejected))
     except Exception as exc:
@@ -1142,7 +1173,51 @@ def _check_mjcf(path: Path, root: Path, mesh_roots: list[Path], shown: str, comp
         return FileReport(shown, "mjcf", "skipped", scene)
     text = path.read_text(encoding="utf-8", errors="replace")
     note = lfs_note(_mjcf_mesh_files(screened or [path], root), root)
-    return FileReport(shown, "mjcf", "checked", note, _attach_lines(_skip_when_unparsed(_scrub(rows, root)), text, "mjcf"))
+    rows = included_meshes_absent(_skip_when_unparsed(_scrub(rows, root)), path, screened, root, v2)
+    return FileReport(shown, "mjcf", "checked", note, _attach_lines(rows, text, "mjcf"))
+
+
+INCLUDED_ABSENT_SKIP = "Not run: MuJoCo cannot compile this file without the included file's meshes; that file is checked on its own."
+
+
+def included_meshes_absent(rows: list[dict], path: Path, screened: list[Path], root: Path, v2) -> list[dict]:
+    """A scene that includes a robot file whose mesh files are not in the repository fails to compile
+    for the same reason the robot file does, which the robot file reports as a parse warn. Report the
+    scene the same way, naming the included file, instead of a parse fail (openlambda g1_revo2
+    ``scene.xml``, 14 Dec 2026). Only a MuJoCo "Error opening file" failure is rewritten."""
+    parse = next((row for row in rows if row.get("id") == "parse"), None)
+    if parse is None or parse.get("status") != "fail" or "Error opening file" not in str(parse.get("measured", {}).get("error", "")):
+        return rows
+    absent: dict[str, list[str]] = {}
+    for source in screened:
+        if source == path:
+            continue
+        try:
+            missing = v2.gaps.mjcf_missing_meshes(source)
+        except Exception:
+            missing = []
+        if missing:
+            absent[rel(source, root)] = missing
+    if not absent:
+        return rows
+    files = sorted(absent)
+    every = sorted({name for names in absent.values() for name in names})
+    warn = {
+        "id": "parse", "status": "warn",
+        "measured": {"missing_meshes": every, "compiled": False, "in_included": files},
+        "threshold": parse.get("threshold", {}),
+        "explanation": f"The XML reads, but MuJoCo cannot compile it: it includes {', '.join(files)}, whose {len(every)} mesh "
+        "file(s) are missing. That file is checked on its own; rows here need the compiled scene and do not run.",
+    }
+    out = []
+    for row in rows:
+        if row is parse:
+            out.append(warn)
+        elif row.get("status") == "skipped" and row.get("explanation") == "Not run: the file did not parse.":
+            out.append({**row, "explanation": INCLUDED_ABSENT_SKIP})
+        else:
+            out.append(row)
+    return out
 
 
 NO_BODIES_NOTE = "It defines no bodies (a viewer or scene settings file), so there is nothing to check."
