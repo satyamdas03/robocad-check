@@ -31,7 +31,7 @@ from pathlib import Path
 
 from defusedxml import ElementTree as ET
 
-from robocad_check import engine, locate, meshes, numberscan, xmlstrict
+from robocad_check import dynamics, engine, locate, meshes, numberscan, xmlstrict
 
 DEFAULT_PATTERNS = ("**/*.urdf", "**/*.xml", "**/*.mjcf", "**/*.xacro", "**/*.usd", "**/*.usda", "**/*.usdc", "**/*.usdz")
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".tox", ".mypy_cache", ".pytest_cache"}
@@ -1098,6 +1098,7 @@ def _check_mjcf(path: Path, root: Path, mesh_roots: list[Path], shown: str, comp
         # (``../meshes``) as far as the repository root that mjcf_unsafe_paths screened against.
         rows = v2.checks(path, compare_path=compare, root=root) if _takes_root(v2) else v2.checks(path, compare_path=compare)
         rows = mujoco_version_rows([*rows, *strict])
+        rows += dynamics.rows(path)  # 0.1.12: contact_at_rest, servo_chatter (simulated, command line only)
     except Exception as exc:
         return FileReport(shown, "mjcf", "error", f"checks crashed: {type(exc).__name__}: {exc}")
     text = path.read_text(encoding="utf-8", errors="replace")
