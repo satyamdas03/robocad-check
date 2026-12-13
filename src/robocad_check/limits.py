@@ -709,18 +709,22 @@ def _apply_safety(side: Side, config_path: Path, model: Side, model_path: Path, 
             note = (f"{SAFETY_FIELD} = {factor:g} ({where}): training clips each joint's torque at {factor:g} x the effort in the "
                     f"robot file it loads ({scale['asset'] or 'asset.file not set'}), which was not found, so the clip is not shown.")
         else:
-            base = model if target.resolve() == Path(model_path).resolve() else read_model(target, target.name)
+            itself = target.resolve() == Path(model_path).resolve()
+            base = model if itself else read_model(target, target.name)
             joints = 0
             for joint in base.joints:
                 effort = _model_value(base, joint, "effort")
                 if effort is None or any(e.quantity == "effort" and _matches(e, joint) for e in side.entries):
                     continue
                 side.entries.append(Entry("effort", joint, False, factor * effort, SAFETY_FIELD, scale["line"], side.group,
-                                          role="safety_clip"))
+                                          role="safety_clip", info=itself))
                 joints += 1
             note = (f"{SAFETY_FIELD} = {factor:g} ({where}): training clips each joint's torque at {factor:g} x the effort in "
                     f"{target.name}, the asset.file it loads (humanoid-gym legged_robot.py), so this column's effort for "
                     f"{joints} joint(s) is that product.")
+            if itself:  # 0.1.11: against the same file the clip is the design (ratio = the factor), never a difference
+                note += (f" That is the file checked here, so each ratio is {factor:g} by design: shown as info, "
+                         "not counted.")
         side.notes.append(note)
 
 
@@ -977,9 +981,10 @@ def check(model_path: Path, config_paths: list[Path], *, names: list[str] | None
                         "model_note": model.defaults.get((joint, MODEL_QUANTITY[quantity])),
                         "config": None, "where": None, "field": None, "role": None, "ratio": None, "differs": None, "kind": "compare"}
                 hits = [e for e in side.entries if e.quantity == quantity and _matches(e, joint)]
-                if quantity == "peak" and hits and all(e.info for e in hits):
+                if hits and all(e.info for e in hits):
                     clip = clips.get(joint)
-                    if clip is not None and len({e.value for e in hits}) == 1 and abs(hits[0].value - clip) <= TOLERANCE * max(clip, 1e-9):
+                    if (quantity == "peak" and clip is not None and len({e.value for e in hits}) == 1
+                            and abs(hits[0].value - clip) <= TOLERANCE * max(clip, 1e-9)):
                         hits = []  # peak equals the clip: one row per joint, the clip's
                     else:
                         cell["kind"] = "info"
@@ -1075,6 +1080,10 @@ def summary(result: dict) -> str:
                 "compared. This says where they differ, not which is right.")
     if counts["compared"]:
         return f"{_subject(result)} in {result['model']} and {files} agree within {TOLERANCE:.1%} on all {counts['compared']} joint values compared."
+    info = sum(1 for row in result["joints"] for cell in row["values"] if cell.get("kind") == "info" and cell["config"] is not None)
+    if info:
+        return (f"No joint limit could be compared between {result['model']} and {files}; {info} value(s) are shown as info, "
+                "not counted (by design, see the info rows).")
     return f"No joint limit could be compared between {result['model']} and {files}."
 
 
@@ -1112,8 +1121,11 @@ def lines(result: dict) -> list[str]:
                 stated += f" ({cell['model_note']})"
             out.append(f"  {mark:<8}{row['joint']} {_what(row['quantity'], cell.get('role'))}: {result['model']} {stated}, "
                        f"{cell['file']} {_num(cell['config'])}{where}{ratio}")
-    if any(cell.get("kind") == "info" for row in result["joints"] for cell in row["values"]):
+    info_roles = {cell.get("role") for row in result["joints"] for cell in row["values"] if cell.get("kind") == "info"}
+    if ROLES["peak"] in info_roles:
         out.append("info rows: a DC motor's peak torque (saturation_effort) is shown, not counted: a peak above the clip is by design.")
+    if ROLES["safety_clip"] in info_roles:
+        out.append(f"info rows: a training clip ({SAFETY_FIELD}) on the file it scales is shown, not counted: its ratio is the clip factor by design.")
     for curve in result.get("curves", []):
         numbers = ", ".join(f"{name} {_num(item['value'])}" + (f" ({item['note']})" if item.get("note") else "")
                             for name, item in curve["numbers"].items())
@@ -1141,8 +1153,6 @@ def lines(result: dict) -> list[str]:
             why = item.get("why") or "not a number the check can read"
             where = item.get("where") or f"{column.get('source') or label}:{item['line']}"
             out.append(f"Not read: {where} {item['field']} = {item['text']} ({why})")
-        for note in column["notes"]:
-            out.append(f"Note: {note}")
     out.append(f"exit {result['exit_code']}")
     return out
 
