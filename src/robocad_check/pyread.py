@@ -200,6 +200,14 @@ class Reader:
                 return MATH[(base.id, node.attr)]
             if _is_environ(node):
                 return Runtime(f"{RUNTIME} (os.environ)")
+            if isinstance(base, ast.Name) and base.id not in env and len(module.assigns.get(base.id, ())) == 1:
+                # ``ACTUATOR_5020.effort_limit`` where ``ACTUATOR_5020 = ElectricActuator(effort_limit=25.0, ...)``
+                # (mjlab g1_constants.py, 13 Dec 2026): the keyword the constructor was given.
+                built = module.assigns[base.id][0]
+                if isinstance(built, ast.Call):
+                    given = next((k for k in built.keywords if k.arg == node.attr), None)
+                    if given is not None:
+                        return self.fold(module, given.value, None, depth + 1)
             if isinstance(base, ast.Name) and base.id in module.imports and module.imports[base.id][2] is None:
                 for other in self._imported(module, base.id):
                     found = self.name(other, node.attr, depth + 1)
@@ -292,6 +300,46 @@ class Reader:
                 out_dict[key] = value
             return out_dict
         return NotRead()
+
+    def bindings(self, module: Module, comp: ast.AST) -> list[dict] | None:
+        """The loop variables of a comprehension, one dict per item: ``for a, b in zip(A, B)`` and
+        ``for x in X`` (a tuple of names unpacks), each later ``for`` read with the earlier names bound.
+        None when a source does not fold to a list of known length, or a ``for`` has an ``if``.
+        0.1.13, 13 Dec 2026: YAHMP builds one actuator per joint in a generator over three tuples."""
+        if not isinstance(comp, (ast.GeneratorExp, ast.ListComp, ast.SetComp)):
+            return None
+        self._budget = BUDGET
+        envs: list[dict] = [{}]
+        for gen in comp.generators:
+            if gen.ifs or gen.is_async:
+                return None
+            nxt: list[dict] = []
+            for env in envs:
+                it = gen.iter
+                if isinstance(it, ast.Call) and isinstance(it.func, ast.Name) and it.func.id == "zip" \
+                        and "zip" not in module.assigns and all(k.arg == "strict" for k in it.keywords):
+                    parts = [self.fold(module, a, env, 1) for a in it.args]
+                    if not parts or not all(isinstance(p, list) for p in parts):
+                        return None
+                    items = [list(t) for t in zip(*parts)]
+                elif isinstance(it, (ast.Tuple, ast.List)):
+                    items = [self.fold(module, e, env, 1) for e in it.elts]  # a value read at run time stays one item
+                else:
+                    items = self.fold(module, it, env, 1)
+                    if not isinstance(items, list):
+                        return None
+                for item in items:
+                    if isinstance(gen.target, ast.Name):
+                        nxt.append({**env, gen.target.id: item})
+                    elif isinstance(gen.target, ast.Tuple) and all(isinstance(e, ast.Name) for e in gen.target.elts) \
+                            and isinstance(item, list) and len(item) == len(gen.target.elts):
+                        nxt.append({**env, **{e.id: v for e, v in zip(gen.target.elts, item)}})
+                    else:
+                        return None
+            if not self._spend(len(nxt)):
+                return None
+            envs = nxt
+        return envs
 
     def _spend(self, items: int) -> bool:
         self._budget -= items

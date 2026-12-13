@@ -1797,6 +1797,19 @@ class _PyParser:
         self.fail()
 
 
+def _bool_literal(value):
+    """A macro argument written ``True`` / ``False`` (any case xacro reads: True, true, False, false)
+    is the boolean, as ROS xacro's ``_eval_literal`` makes it, so ``${arg == True}`` holds. The
+    value is the one the global ``True`` / ``False`` have here (1 / 0). 0.1.13, 13 Dec 2026: LimX
+    PF_P441A ``leg.xacro`` passes ``mirror_STL="True"`` and tests ``${(mirror_STL == True)}``."""
+    if isinstance(value, str):
+        if value in ("True", "true"):
+            return 1.0
+        if value in ("False", "false"):
+            return 0.0
+    return value
+
+
 def _py_truth(value) -> bool:
     """The condition rule xacro:if uses, plus Python's empty dict and list."""
     if value is None or value is UNDEFINED:
@@ -2739,6 +2752,7 @@ class _Expansion:
                 properties[key] = list(named[0].child_nodes)
             else:
                 properties[key] = self.evaluate_attribute(param["def"], outer_props)
+            properties[key] = _bool_literal(properties[key])
         for child in list(macro.node.child_nodes):
             nodes: list = []
             self.process(child, properties, macros, nodes)

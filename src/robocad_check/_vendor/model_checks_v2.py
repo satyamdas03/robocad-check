@@ -51,6 +51,7 @@ from pathlib import Path
 from robocad_check._vendor import model_checks as tier1
 from robocad_check._vendor import model_checks_collision as collision
 from robocad_check._vendor import model_checks_extra as extra
+from robocad_check._vendor.mjcf_reader import principal_moments
 from robocad_check._vendor import model_checks_gaps as gaps
 from robocad_check._vendor import model_checks_joints as joints
 from robocad_check._vendor import model_checks_sim as sim
@@ -62,6 +63,7 @@ ORDER = [
 ]
 
 BARE_NOTE = "MJCF reading: a body with zero mass and a zero tensor states no inertial."
+TRIANGLE_NOTE = "A tensor with products of inertia is judged on its principal moments, as MuJoCo reads it."
 WELD_NOTE = "MJCF reading: a body nested with no joint is welded to its parent, and a top-level joint hangs from the world body."
 
 # A welded frame this light, with every inertia term this small, is a marker (a tool point, a sensor
@@ -195,10 +197,40 @@ def correct_mass_nonpositive(row: dict, model: tier1.RobotModel, structure: dict
         else:
             explanation = "Every moving link states a positive mass."
         explanation += f" Exempt, fixed to the world (a top-level body with no joint): {', '.join(static)}."
+    carried = carrying_bodies(model, structure, measured.get("nonpositive", []))
+    if carried:  # MuJoCo joins welded bodies to the moving one and judges the sum (LuwuDynamics mini2s base, 13 Dec 2026)
+        measured["nonpositive"] = [name for name in measured["nonpositive"] if name not in carried]
+        measured["exempt_carried"] = carried
+        status = "fail" if measured["nonpositive"] else "pass"
+        explanation = (f"{len(measured['nonpositive'])} link(s) with mass <= 0 that can move." if status == "fail"
+                       else "Every moving link states a positive mass.")
+        if measured.get("exempt_static"):
+            explanation += f" Exempt, fixed to the world (a top-level body with no joint): {', '.join(measured['exempt_static'])}."
+        explanation += f" {CARRIED_NOTE}: {', '.join(carried)}."
     if status == row["status"] and measured == row["measured"]:
         return row
     measured["tier1_status"] = row["status"]
     return {"id": row["id"], "status": status, "measured": measured, "threshold": result.threshold, "explanation": f"{explanation} {WELD_NOTE}"}
+
+
+CARRIED_NOTE = "Exempt, massless but carrying welded bodies with mass, which MuJoCo adds to it"
+
+
+def carrying_bodies(model: tier1.RobotModel, structure: dict, names: list[str]) -> list[str]:
+    """The massless bodies among ``names`` whose welded descendants (bodies nested with no joint, which
+    MuJoCo joins to them) carry a positive mass: MuJoCo loads those, judging the joined body."""
+    welded = set(structure.get("welded", []))
+    children: dict[str, list[str]] = {}
+    for child, parent in structure.get("parents", {}).items():
+        if child in welded:
+            children.setdefault(parent, []).append(child)
+
+    def joined_mass(name: str) -> float:
+        link = model.links.get(name)
+        own = link.mass_kg if link is not None and link.has_inertial else 0.0
+        return own + sum(joined_mass(child) for child in children.get(name, []))
+
+    return [name for name in names if name not in welded and joined_mass(name) > 0.0]
 
 
 def welded_frames(model: tier1.RobotModel, welded: list[str] | set[str]) -> list[str]:
@@ -232,7 +264,7 @@ def correct_inertia_row(row: dict, model: tier1.RobotModel, frames: list[str] | 
     * Both formats: the welded marker frames in ``frames`` (``welded_frames``) are not judged.
 
     Unchanged rows come back as they were; a changed row keeps the frozen verdict in ``tier1_status``."""
-    check = {"inertia_pd": tier1.check_inertia_pd, "inertia_zeroish": tier1.check_inertia_zeroish, "inertia_triangle": tier1.check_inertia_triangle}[row["id"]]
+    check = {"inertia_pd": tier1.check_inertia_pd, "inertia_zeroish": tier1.check_inertia_zeroish, "inertia_triangle": check_inertia_triangle}[row["id"]]
     bare = copy.deepcopy(model)
     if model.format == "mjcf":
         for link in bare.links.values():
@@ -241,9 +273,15 @@ def correct_inertia_row(row: dict, model: tier1.RobotModel, frames: list[str] | 
     first = check(bare)
     out = row
     if not _same(first, row):
+        notes = []
+        if model.format == "mjcf" and not _same(tier1.check_inertia_triangle(bare) if row["id"] == "inertia_triangle" else first, row):
+            notes.append(BARE_NOTE)
+        if row["id"] == "inertia_triangle" and first.measured != tier1.check_inertia_triangle(bare).measured:
+            notes.append(TRIANGLE_NOTE)
         measured = dict(first.measured)
         measured["tier1_status"] = row["status"]
-        out = {"id": row["id"], "status": first.status, "measured": measured, "threshold": first.threshold, "explanation": f"{first.explanation} {BARE_NOTE}"}
+        out = {"id": row["id"], "status": first.status, "measured": measured, "threshold": first.threshold,
+               "explanation": " ".join([first.explanation, *notes])}
     if not frames:
         return out
     for name in frames:
@@ -262,6 +300,31 @@ def correct_inertia_row(row: dict, model: tier1.RobotModel, frames: list[str] | 
 INERTIA_ROWS = ("inertia_pd", "inertia_zeroish", "inertia_triangle")
 
 
+def check_inertia_triangle(model: tier1.RobotModel):
+    """The frozen ``inertia_triangle``, judged on the principal moments when the tensor has products of
+    inertia (0.1.13, 13 Dec 2026). The frozen rule sorts the diagonal only, so Galaxea R1 Lite A1Z
+    ``left_arm_link6`` (ixy equal to ixx) passed while MuJoCo refuses the file: "inertia must satisfy
+    A + B >= C". A tensor with a zero on the diagonal keeps the frozen reading (``inertia_zeroish``
+    and ``inertia_pd`` judge it; its eigenvalues are rounding noise)."""
+    bad = []
+    for name, link in model.links.items():
+        if not link.has_inertial:
+            continue
+        if any(link.inertia_offdiag) and min(link.inertia_diag) > 0.0:
+            big, mid, small = principal_moments((*link.inertia_diag, *link.inertia_offdiag))
+            violated = small + mid < big * (1.0 - 1e-9)
+        else:
+            small, mid, big = sorted(link.inertia_diag)
+            violated = small + mid < big
+        if violated:
+            bad.append(name)
+    frozen = tier1.check_inertia_triangle(model)
+    if bad == frozen.measured["violations"]:
+        return frozen
+    return tier1._result("inertia_triangle", "fail" if bad else "pass", {"violations": bad}, frozen.threshold,
+                         f"triangle inequality violated: {', '.join(bad)}" if bad else "Every stated tensor obeys the triangle inequality.")
+
+
 def correct_rows(rows: list[dict], path: str | Path) -> list[dict]:
     """Apply the v2 corrections to frozen Tier-1 rows: on MJCF the tree, mass and inertia readings
     (see the module note); on both formats the welded marker frames in the inertia rows."""
@@ -272,7 +335,7 @@ def correct_rows(rows: list[dict], path: str | Path) -> list[dict]:
         frames = welded_frames(model, urdf_welded(model))
         rows = [word_mass_nonpositive(row, model) for row in rows]
         if not frames:
-            return rows
+            return [correct_inertia_row(row, model) if row["id"] == "inertia_triangle" else row for row in rows]
         return [correct_inertia_row(row, model, frames) if row["id"] in INERTIA_ROWS else row for row in rows]
     model = tier1.load_mjcf(path)
     if model.parse_error:

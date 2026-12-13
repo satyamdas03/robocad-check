@@ -127,7 +127,13 @@ def quantity_of(name: str) -> str | None:
     tokens = re.split(r"[^a-z]+", text)
     if not ("limit" in text or "max" in tokens or text.startswith("max") or "_max" in text):
         return None
-    if "effort" in text or "torque" in text:
+    effort_word = "effort" in text or "torque" in text
+    speed_word = "velocity" in text or "vel" in tokens or "speed" in text
+    if effort_word and speed_word:
+        # ``effort_weaken_velocity_limit`` (Leju LejuLab-Train, 13 Dec 2026): the speed where the effort
+        # limit starts to fall, neither an effort limit nor a velocity limit, so not compared.
+        return None
+    if effort_word:
         return "effort"
     if "velocity" in text or "vel" in tokens or "speed" in text:
         return "velocity"
@@ -278,7 +284,12 @@ KNOWN_ACTUATORS = {
     "DCMotorCfg": "dc_motor", "ActuatorNetMLPCfg": "dc_motor", "ActuatorNetLSTMCfg": "dc_motor",
     "RemotizedPDActuatorCfg": "angle_table",
     "BamActuatorCfg": "unknown",
+    # mjlab (13 Dec 2026, pal_mjlab TALOS): built-in MuJoCo actuators; effort_limit becomes the actuator's
+    # force range, so it is the clip, like Isaac Lab's implicit actuator.
+    "BuiltinPositionActuatorCfg": None, "BuiltinMotorActuatorCfg": None, "BuiltinVelocityActuatorCfg": None,
 }
+# The keyword that names an actuator's joints: Isaac Lab ``joint_names_expr``, mjlab ``target_names_expr``.
+NAMES_EXPR = ("joint_names_expr", "target_names_expr")
 FORMULAS = {
     "dc_motor": ("tau_max(v) = min(saturation_effort * (1 - v / velocity_limit), effort_limit); "
                  "tau_min(v) = max(saturation_effort * (-1 - v / velocity_limit), -effort_limit) "
@@ -313,6 +324,11 @@ def _assets(statement: ast.AST, reader: pyread.Reader, module) -> list[tuple[str
             if not ASSET_FIELD.fullmatch(name):
                 continue
             text = reader.fold(module, value)
+            if not isinstance(text, str) and isinstance(value, ast.JoinedStr) and value.values \
+                    and isinstance(value.values[-1], ast.Constant) and isinstance(value.values[-1].value, str):
+                # f"{ASSET_DIR}/kuavos54/urdf/kuavoS54_mini_col.urdf" (Leju LejuLab-Train, 13 Dec 2026): the
+                # prefix is not read, the file name is, and that is what the model is matched on.
+                text = value.values[-1].value
             if isinstance(text, str) and text.lower().endswith(ASSET_SUFFIXES):
                 found.append((name, text, value.lineno))
     return found
@@ -401,7 +417,7 @@ def read_python(path: Path, shown: str, reader: pyread.Reader | None = None) -> 
             target = statement.targets[0] if isinstance(statement, ast.Assign) else statement.target
         target_text = ast.unparse(target) if target is not None else ""
         calls = [n for n in ast.walk(statement) if isinstance(n, ast.Call)]
-        actuators = [c for c in calls if any(k.arg == "joint_names_expr" for k in c.keywords)]
+        actuators = [c for c in calls if any(k.arg in NAMES_EXPR for k in c.keywords)]
         value = getattr(statement, "value", None)
         # ``t1_23dof = RobotConfig(dof_names=[...], dof_effort_limit_list=[...], ...)`` (holosoma, 13 Dec 2026):
         # a top-level call that names its joints is one robot config, so each is its own column.
@@ -428,6 +444,11 @@ def read_python(path: Path, shown: str, reader: pyread.Reader | None = None) -> 
         item = {"field": name, "line": node.lineno, "text": text(node, owner), "patterns": patterns or [], "group": group}
         if isinstance(folded, pyread.NotRead):
             item["why"] = folded.why
+        same = next((o for o in side.not_read if all(o.get(k) == item.get(k) for k in ("field", "line", "text", "group", "why"))), None)
+        if same is not None and loop_env["env"] is not None:
+            # one line read once per comprehension item: listed once, with every pattern
+            same["patterns"] = list(dict.fromkeys([*same["patterns"], *item["patterns"]]))
+            return
         if owner is not None and owner is not module:
             item["where"] = f"{owner.rel}:{node.lineno}"
         item.update(extra)
@@ -437,7 +458,7 @@ def read_python(path: Path, shown: str, reader: pyread.Reader | None = None) -> 
             owner: pyread.Module | None = None, label: str | None = None):
         """Read one limit value (a number for every pattern, or a dict of patterns); the folded value back."""
         owner = owner or module
-        folded = reader.fold(owner, node)
+        folded = reader.fold(owner, node, loop_env["env"] if owner is module else None)
         origin = owner is not module
 
         def where(line: int) -> str:
@@ -463,13 +484,30 @@ def read_python(path: Path, shown: str, reader: pyread.Reader | None = None) -> 
         unread(name, node, folded, patterns, group, owner)
         return folded
 
+    loop_env: dict = {"env": None}  # a comprehension's loop variables while one of its actuators is read
+    comp_of: dict[int, ast.AST] = {}
+    for comp in ast.walk(tree):
+        if isinstance(comp, (ast.GeneratorExp, ast.ListComp, ast.SetComp)):
+            for inner in ast.walk(comp.elt):
+                comp_of.setdefault(id(inner), comp)
     used: set[int] = set()
     actuator_classes: set[int] = set()
+    actuator_constants: set[str] = set()  # module names an actuator config reads (mjlab ARM_567_EFFORT_LIMIT)
+    calls_read = []
     for node in ast.walk(tree):
-        if not (isinstance(node, ast.Call) and any(kw.arg == "joint_names_expr" for kw in node.keywords)):
+        if not (isinstance(node, ast.Call) and any(kw.arg in NAMES_EXPR for kw in node.keywords)):
             continue
+        comp = comp_of.get(id(node))
+        envs = reader.bindings(module, comp) if comp is not None else None
+        # 0.1.13: an actuator built in a comprehension (YAHMP ``for joint_name, stiffness, damping in
+        # zip(...)``) is read once per item, its loop variables bound
+        calls_read += [(node, env) for env in envs] if envs else [(node, None)]
+    for node, loop_env["env"] in calls_read:
         keywords = {kw.arg: kw for kw in node.keywords if kw.arg}
-        patterns = pyread.strings(reader.fold(module, keywords["joint_names_expr"].value))
+        names_kw = next(keywords[k] for k in NAMES_EXPR if k in keywords)
+        used.add(id(names_kw))
+        actuator_constants.update(n.id for kw in node.keywords for n in ast.walk(kw.value) if isinstance(n, ast.Name))
+        patterns = pyread.strings(reader.fold(module, names_kw.value, loop_env["env"]))
         group = group_of.get(id(node), "")
         info = _describe(reader, module, node)
         actuator_classes |= {id(cls) for _, cls in info["chain"]}
@@ -564,6 +602,7 @@ def read_python(path: Path, shown: str, reader: pyread.Reader | None = None) -> 
                             "formula": FORMULAS[kind], "joints": patterns or [], "group": group, "numbers": numbers})
 
     _read_safety(tree, reader, module, side, group_of)
+    loop_env["env"] = None
     for scope in ast.walk(tree):
         body = getattr(scope, "body", None)
         if isinstance(scope, ast.ClassDef) and scope.name.lower() == "safety":
@@ -606,6 +645,8 @@ def read_python(path: Path, shown: str, reader: pyread.Reader | None = None) -> 
                            values=numbers)
             elif isinstance(folded, pyread.Runtime):
                 unread(target, node, folded, [], group)
+            elif scope is tree and target in actuator_constants:
+                continue  # read through the actuator config that uses it (pal_mjlab talos_constants.py)
             elif not (target or "").lower().startswith("soft_"):  # legged_gym soft_* limits are fractions
                 unread(target, node, None, [], group, why="a single value not tied to joints")
     for node in ast.walk(tree):  # keywords outside actuator configs: torque_limits={...}, replace(cfg, dof_effort_limit_list=[...])
@@ -821,7 +862,7 @@ def read_yaml(path: Path, shown: str) -> Side:
         if not isinstance(node, yaml.MappingNode):
             return
         pairs = [(k.value, k, v) for k, v in node.value if isinstance(k, yaml.ScalarNode)]
-        patterns = next((strings(v) for name, _, v in pairs if name == "joint_names_expr"), None)
+        patterns = next((strings(v) for name, _, v in pairs if name in NAMES_EXPR), None)
         names = next((strings(v) for name, _, v in pairs if name == "joint_names"), None)
         group = patterns if patterns is not None else names
         for name, key, item in pairs:
@@ -955,6 +996,45 @@ def _pair_in_model_order(side: Side, model: Side) -> None:
     side.not_read[:] = kept
 
 
+MJLAB_ROBOT = re.compile(r"\b(EntityArticulationInfoCfg|EntityCfg)\b")
+
+
+def _is_mjlab_robot_config(path: Path, model_path: Path) -> bool:
+    """An mjlab robot config: a Python file that names this MJCF (``G1_XML = ... / "g1.xml"``) and builds
+    the robot's articulation. mjlab writes its actuators' effort limit, armature and gains into the MJCF
+    when it builds the robot, so for a joint the MJCF states nothing for, this file's value is the model's
+    (0.1.13, 13 Dec 2026: mjlab ``g1_constants.py`` and YAHMP's G1 training config)."""
+    if path.suffix != ".py" or model_path.suffix.lower() != ".xml":
+        return False
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    quoted = re.search(r"[\"'/]" + re.escape(model_path.name) + r"[\"']", text)
+    return bool(quoted and MJLAB_ROBOT.search(text))
+
+
+def _fill_from_robot_config(model: Side, side: Side) -> list[tuple[str, str]]:
+    """Give the model the values an mjlab robot config sets where the MJCF states none (or only MuJoCo's
+    default armature 0). One value per joint and quantity, or nothing. The keys filled come back."""
+    done = []
+    for joint in model.joints:
+        for quantity in ("effort", "velocity", "armature"):
+            if _model_value(model, joint, quantity) is not None and (joint, quantity) not in model.defaults:
+                continue
+            hits = [e for e in side.entries if e.quantity == quantity and not e.info and not e.role and _matches(e, joint)]
+            values = {e.value for e in hits}
+            if len(values) != 1:
+                continue
+            first = hits[0]
+            model.entries = [e for e in model.entries if not (e.quantity == quantity and e.key == joint)]
+            model.entries.append(Entry(quantity, joint, False, first.value, first.field, first.line))
+            model.where[(joint, quantity)] = f"{first.origin or f'{side.source or side.file}:{first.line}'} {first.field}"
+            model.defaults[(joint, quantity)] = f"set by {side.source or side.file}, which mjlab applies to the MJCF"
+            done.append((joint, quantity))
+    return done
+
+
 def check(model_path: Path, config_paths: list[Path], *, names: list[str] | None = None, root: Path | None = None,
           recorded: list[Path] | None = None) -> dict:
     """The per-joint table. ``names``: how to show each file (model first); default: the file names.
@@ -970,6 +1050,7 @@ def check(model_path: Path, config_paths: list[Path], *, names: list[str] | None
     reader = pyread.Reader(root)
     sides = []
     skipped: list[str] = []
+    filled: dict[tuple[str, str], int] = {}  # (joint, quantity) the model takes from an mjlab robot config -> that column
     for path, label in zip(paths[1:], shown[1:]):
         found = read_config(path, label, reader)
         loads = [s for s in found if any(Path(v.replace("\\", "/")).name == paths[0].name for _, v, _ in s.assets)]
@@ -984,6 +1065,8 @@ def check(model_path: Path, config_paths: list[Path], *, names: list[str] | None
             if side.scales:
                 _apply_safety(side, path, model, paths[0], root)
             sides.append(side)
+        if _is_mjlab_robot_config(path, paths[0]):
+            filled.update({key: id(side) for side in found for key in _fill_from_robot_config(model, side)})
     sides += [read_recorded(path, path.name) for path in recorded]
     result = {
         "model": shown[0], "config_files": list(shown[1:]), "recorded_files": [p.name for p in recorded], "tolerance": TOLERANCE,
@@ -1010,6 +1093,8 @@ def check(model_path: Path, config_paths: list[Path], *, names: list[str] | None
                         "model_note": model.defaults.get((joint, MODEL_QUANTITY[quantity])),
                         "config": None, "where": None, "field": None, "role": None, "ratio": None, "differs": None, "kind": "compare"}
                 hits = [e for e in side.entries if e.quantity == quantity and _matches(e, joint)]
+                if hits and filled.get((joint, MODEL_QUANTITY[quantity])) == id(side):
+                    cell["kind"] = "info"  # the model's own value, set by this file: shown, not compared
                 if hits and all(e.info for e in hits):
                     clip = clips.get(joint)
                     if (quantity == "peak" and clip is not None and len({e.value for e in hits}) == 1
@@ -1050,6 +1135,9 @@ def check(model_path: Path, config_paths: list[Path], *, names: list[str] | None
     result["joints"] = [row for row in rows.values()
                         if any(cell["config"] is not None or (cell["model"] is not None and row["quantity"] not in OPTIONAL)
                                for cell in row["values"])]
+    if filled:
+        base = next(side for side in sides if id(side) == next(iter(filled.values())))
+        result["robot_config"] = {"file": base.file, "count": len(filled)}
     result["exit_code"] = 1 if result["counts"]["differ"] else 0
     return result
 
@@ -1112,6 +1200,12 @@ def summary(result: dict) -> str:
     if counts["compared"]:
         return f"{_subject(result)} in {result['model']} and {files} agree within {TOLERANCE:.1%} on all {counts['compared']} joint values compared."
     info = sum(1 for row in result["joints"] for cell in row["values"] if cell.get("kind") == "info" and cell["config"] is not None)
+    robot = result.get("robot_config")
+    if robot:
+        others = [c["file"] for c in result["columns"] if c["file"] != robot["file"]]
+        if others:
+            return (f"Nothing differs: {', '.join(others)} set{'s' if len(others) == 1 else ''} no limit of {'its' if len(others) == 1 else 'their'} own "
+                    f"for {result['model']}'s joints, so the {robot['count']} value(s) {robot['file']} sets apply (mjlab writes them into the MJCF).")
     if info:
         return (f"No joint limit could be compared between {result['model']} and {files}; {info} value(s) are shown as info, "
                 "not counted (by design, see the info rows).")
@@ -1161,6 +1255,9 @@ def lines(result: dict) -> list[str]:
     info_roles = {cell.get("role") for row in result["joints"] for cell in row["values"] if cell.get("kind") == "info"}
     if ROLES["peak"] in info_roles:
         out.append("info rows: a DC motor's peak torque (saturation_effort) is shown, not counted: a peak above the clip is by design.")
+    if result.get("robot_config"):
+        out.append(f"info rows: {result['robot_config']['file']} sets these values and mjlab writes them into {result['model']}, "
+                   "so they are the model's: shown, not compared with themselves.")
     if ROLES["safety_clip"] in info_roles:
         out.append(f"info rows: a training clip ({SAFETY_FIELD}) on the file it scales is shown, not counted: its ratio is the clip factor by design.")
     for curve in result.get("curves", []):
@@ -1174,7 +1271,9 @@ def lines(result: dict) -> list[str]:
             out.append(f"{label}: {count} armature values not compared ({result['model']} is a URDF: URDF has no armature element, "
                        "so the simulator takes armature from the config)")
         else:
-            out.append(f"{label}: {count} {quantity} values not compared ({result['model']} states no {quantity} limit for those joints)")
+            hint = ("; for an mjlab robot, also give the robot config that builds this MJCF (its *_constants.py), whose limits mjlab applies"
+                    if result["model"].lower().endswith(".xml") and not result.get("robot_config") else "")
+            out.append(f"{label}: {count} {quantity} values not compared ({result['model']} states no {quantity} limit for those joints{hint})")
     for column in result["columns"]:
         label = column["file"]
         if column["config_only"]:

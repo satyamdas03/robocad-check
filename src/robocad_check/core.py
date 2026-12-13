@@ -522,17 +522,29 @@ def _mjcf_unsafe_paths(path: Path, root: Path, mesh_roots: list[Path]) -> dict[s
 
     # Compiler folders apply model-wide, from whichever file sets them, so collect them all first.
     prefixes: list[list[str]] = [[]]
+    by_dir: dict[str, list[list[str]]] = {name: [] for name in MJCF_COMPILER_DIRS}
     for source, tree in files:
         for compiler in tree.iter("compiler"):
             for name in MJCF_COMPILER_DIRS:
                 value = compiler.get(name)
                 if value is None:
                     continue
-                parts = meshes._lexical_parts(value)
+                parts = _dir_parts(value)
                 if parts is None or not all(meshes._inside(folder.joinpath(*parts), bases) for folder in folders(source)):
                     out[value] = "directory is absolute, a share, a drive or outside the repository"
                 else:
                     prefixes.append(parts)
+                    by_dir[name].append(parts)
+
+    def element_prefixes(tag: str) -> list[list[str]]:
+        # MuJoCo reads a mesh or height field from meshdir and a texture from texturedir (assetdir sets
+        # both), and only from there when one is set (dyna_robot_description, meshdir="assets" with
+        # ../../ paths that stay inside the repo, 13 Dec 2026). Any other element: every folder.
+        own = by_dir["meshdir"] if tag in ("mesh", "hfield") else by_dir["texturedir"] if tag == "texture" else None
+        if own is None:
+            return prefixes
+        chosen = own + by_dir["assetdir"]
+        return chosen or [[]]
     for source, tree in files:
         for element in tree.iter():
             if not isinstance(element.tag, str):
@@ -549,10 +561,23 @@ def _mjcf_unsafe_paths(path: Path, root: Path, mesh_roots: list[Path]) -> dict[s
                     continue
                 # Every compiler folder with every base folder: stricter than MuJoCo (which picks
                 # one by element type), never looser.
-                targets = [folder.joinpath(*prefix, *parts) for folder in folders(source) for prefix in prefixes]
+                tag = element.tag.rsplit("}", 1)[-1]
+                targets = [folder.joinpath(*prefix, *parts) for folder in folders(source) for prefix in element_prefixes(tag)]
                 if not all(meshes._inside(target, bases) for target in targets):
                     out[value] = "path leads outside the repository"
     return out
+
+
+def _dir_parts(value: str) -> list[str] | None:
+    """Parts of a compiler directory: ``"./"`` or ``"."`` is the model's own folder (KingKong jumper,
+    Manual-AI MC-dex-hand, 13 Dec 2026); otherwise as ``meshes._lexical_parts``."""
+    text = value.replace("\\", "/")
+    if text and not text.startswith("/") and all(part in ("", ".") for part in text.split("/")):
+        return []
+    return meshes._lexical_parts(value)
+
+
+INCLUDE_MISSING = "included file not found; not screened, MuJoCo not run"
 
 
 def _mjcf_tree(main: Path, root: Path, bases: list[Path], out: dict[str, str]) -> list[tuple[Path, object]]:
@@ -592,7 +617,7 @@ def _mjcf_tree(main: Path, root: Path, bases: list[Path], out: dict[str, str]) -
                 continue  # refused by the attribute screen
             found = [candidate for candidate in candidates if candidate.is_file()]
             if not found:
-                out[value] = "included file not found; not screened, MuJoCo not run"
+                out[value] = INCLUDE_MISSING
             for candidate in found:
                 visit(candidate, depth + 1, value)
 
@@ -1081,8 +1106,16 @@ def _check_mjcf(path: Path, root: Path, mesh_roots: list[Path], shown: str, comp
     fragment = None if rejected else mjcf_fragment(path, root, mesh_roots)
     if fragment is not None:
         return FileReport(shown, "mjcf", "skipped", fragment)
-    screened = [source for source, _tree in _mjcf_tree(path, root, [root, *mesh_roots], {})]
+    tree = _mjcf_tree(path, root, [root, *mesh_roots], {})
+    screened = [source for source, _tree in tree]
     strict = strict_rows(screened or [path], root, MJCF_LOADER)
+    missing = [ref for ref, why in rejected.items() if why == INCLUDE_MISSING]
+    if missing and len(missing) == len(rejected):
+        # Not a path outside the repository: an include that is not where the file says (InstinctMJ
+        # unitree_g1/scene.xml includes g1.xml, which sits in xml/, 13 Dec 2026). MuJoCo cannot load it.
+        text = path.read_text(encoding="utf-8", errors="replace")
+        note = "MuJoCo was not run: a file it includes is not where it says."
+        return FileReport(shown, "mjcf", "checked", note, _attach_lines(_scrub([include_missing_row(missing), *strict], root), text, "mjcf"))
     if rejected:
         text = path.read_text(encoding="utf-8", errors="replace")
         note = "MuJoCo was not run: the file names paths outside the repository, or a file could not be screened."
@@ -1091,6 +1124,9 @@ def _check_mjcf(path: Path, root: Path, mesh_roots: list[Path], shown: str, comp
         import mujoco  # noqa: F401
     except Exception:
         return FileReport(shown, "mjcf", "error", 'MJCF needs MuJoCo: pip install "robocad-check[mjcf]".')
+    if tree and not any(element.tag == "body" for _source, parsed in tree for element in parsed.iter()):
+        # A viewer or scene settings file with no bodies (KingKong jumper rl/mjlab/scene/scene.xml, 13 Dec 2026).
+        return FileReport(shown, "mjcf", "skipped", NO_BODIES_NOTE)
     v2 = engine.load()
     try:
         # v2 corrects the MJCF rows the frozen reader gets wrong (welded bodies, bare frames) and
@@ -1101,9 +1137,51 @@ def _check_mjcf(path: Path, root: Path, mesh_roots: list[Path], shown: str, comp
         rows += dynamics.rows(path)  # 0.1.12: contact_at_rest, servo_chatter (simulated, command line only)
     except Exception as exc:
         return FileReport(shown, "mjcf", "error", f"checks crashed: {type(exc).__name__}: {exc}")
+    scene = scene_name_note(rows, tree)
+    if scene is not None:
+        return FileReport(shown, "mjcf", "skipped", scene)
     text = path.read_text(encoding="utf-8", errors="replace")
     note = lfs_note(_mjcf_mesh_files(screened or [path], root), root)
     return FileReport(shown, "mjcf", "checked", note, _attach_lines(_skip_when_unparsed(_scrub(rows, root)), text, "mjcf"))
+
+
+NO_BODIES_NOTE = "It defines no bodies (a viewer or scene settings file), so there is nothing to check."
+
+INCLUDE_MISSING_RULE = {
+    "rule": "every file an MJCF includes is where the include names it (from the model's folder)",
+    "source": "MuJoCo <include file=...>",
+}
+
+
+def include_missing_row(missing: list[str]) -> dict:
+    return {
+        "id": "parse",
+        "status": "fail",
+        "measured": {"error": f"included file not found: {', '.join(missing)}", "missing_includes": list(missing)},
+        "threshold": dict(INCLUDE_MISSING_RULE),
+        "explanation": f"MuJoCo cannot load this file as it stands: it includes {', '.join(missing)}, which is not where the "
+        "include names it. Move the include path to the file, or check the file it includes on its own.",
+    }
+
+
+_NOT_FOUND = re.compile(r"(body|geom|site|joint|mesh|material|tendon|actuator) '([^']+)' not found")
+
+
+def scene_name_note(rows: list[dict], tree: list[tuple[Path, object]]) -> str | None:
+    """The note for a robot file that names a body (or other element) only its scene defines: mjlab and
+    similar builders add terrain at run time (PAL pal_mjlab Kangaroo contact pairs with 'terrain', 13 Dec
+    2026). None when the parse did not fail that way, or the name is defined in the file after all."""
+    parse = next((row for row in rows if row.get("id") == "parse"), None)
+    if parse is None or parse.get("status") != "fail":
+        return None
+    found = _NOT_FOUND.search(str(parse.get("measured", {}).get("error", "")))
+    if found is None:
+        return None
+    kind, name = found.groups()
+    if any(element.get("name") == name for _source, parsed in tree for element in parsed.iter()):
+        return None
+    return (f"It names {kind} '{name}', which it does not define: a robot file for a scene that adds it (as mjlab adds "
+            f"terrain at run time), so MuJoCo cannot load it on its own. Check a scene file that includes it and defines '{name}'.")
 
 
 def engine_hashes() -> dict:
