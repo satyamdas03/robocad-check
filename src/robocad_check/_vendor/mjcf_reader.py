@@ -4,7 +4,7 @@ The Tier-1 MJCF reader (``model_checks.load_mjcf``) goes through MuJoCo's compil
 no MuJoCo, so anything the website must agree with is read here from the XML itself: default
 classes and ``childclass``, ``compiler angle`` / ``eulerseq`` / ``meshdir``, every orientation form
 (``quat``, ``euler``, ``axisangle``, ``xyaxes``, ``zaxis``), ``fromto``, mesh assets with ``scale``,
-inertials, joints, ``ref`` and keyframes, joint damping / frictionloss / actuatorfrcrange, and joint
+inertials, joints, ``ref`` and keyframes, joint damping / frictionloss / armature / actuatorfrcrange, and joint
 actuators. ``RoboCAD-web/src/model/mjcf.ts`` is the TypeScript mirror.
 
 ``tests/test_mjcf_reader.py`` checks this reader against MuJoCo's compiled model (body frames,
@@ -195,6 +195,8 @@ class MjJoint:
     ref: float
     damping: float = 0.0
     frictionloss: float = 0.0
+    armature: float = 0.0  # MuJoCo's default when no attribute or class sets it
+    armature_set: bool = False  # the file (or a default class) states armature
     actfrc_limited: bool = False
     actfrc_range: tuple[float, float] = (0.0, 0.0)
     axis: tuple[float, float, float] = (0.0, 0.0, 1.0)  # the stated axis (default 0 0 1), normalised as MuJoCo compiles it
@@ -550,6 +552,8 @@ def _read_root(root, doc: MjcfDoc) -> MjcfDoc:
                         ref=ref,
                         damping=_num(attrs.get("damping"), 0.0),
                         frictionloss=_num(attrs.get("frictionloss"), 0.0),
+                        armature=_num(attrs.get("armature"), 0.0),
+                        armature_set=attrs.get("armature") is not None,
                         actfrc_limited=_limited(attrs.get("actuatorfrclimited", "auto"), actfrc, autolimits),
                         actfrc_range=actfrc,
                         axis=tuple(v / norm for v in axis) if norm > 0 else (0.0, 0.0, 0.0),

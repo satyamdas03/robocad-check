@@ -56,15 +56,22 @@ from robocad_check import default_pose, isaac_cfg, locate, pyread
 from robocad_check._vendor import mjcf_reader
 
 TOLERANCE = 0.005  # relative: configs round to a few digits
-QUANTITIES = ("effort", "velocity")
-UNITS = {"effort": "N m (N for a slide joint)", "velocity": "rad/s (m/s for a slide joint)"}
+QUANTITIES = ("effort", "velocity", "armature")
+UNITS = {"effort": "N m (N for a slide joint)", "velocity": "rad/s (m/s for a slide joint)",
+         "armature": "kg m^2 (kg for a slide joint): rotor inertia added to the joint"}
 MODEL_SUFFIXES = (".urdf", ".xml", ".mjcf")
 YAML_SUFFIXES = (".yaml", ".yml")
 ISAAC_FIELDS = {  # Isaac Lab before and after the actuator_* / joint_* renames
     "effort_limit": "effort", "actuator_effort_limit": "effort", "effort_limit_sim": "effort", "joint_effort_limit": "effort",
     "velocity_limit": "velocity", "actuator_velocity_limit": "velocity", "velocity_limit_sim": "velocity",
     "joint_velocity_limit": "velocity",
+    "armature": "armature",
 }
+# A name that holds armature values: ``armature``, ``dof_armature_list``, ``joint_armature``. Names with more
+# words (``armature_range``, ``armature_randomization``, ``apply_dof_armature_in_isaacgym``) are not values.
+ARMATURE_NAME = re.compile(r"(dof_|joint_|motor_)?armatures?(_list|_values)?")
+ASSET_FIELD = re.compile(r"(urdf|xml|mjcf|usd|asset|model)?_?(file|path)", re.IGNORECASE)
+ASSET_SUFFIXES = (".urdf", ".xml", ".mjcf", ".usd", ".usda", ".usdc")
 REGEX_CHARS = set(".*+?[](){}|^$\\")
 
 
@@ -105,11 +112,18 @@ class Side:
     # MJCF model: joint -> why MuJoCo applies no torque limit to it (one actuator, read, with no force or
     # control bound that limits torque). Compared with a config's cap as a difference (12 Dec 2026, TienKung).
     unbounded: dict = field(default_factory=dict)
+    # model files: (joint, quantity) -> why the value is MuJoCo's default (armature not set: 0)
+    defaults: dict = field(default_factory=dict)
+    # Python: the robot files a config loads ([(field, value, line)]), to compare only the config that loads the model
+    assets: list = field(default_factory=list)
+    asset_groups: dict = field(default_factory=dict)  # Python, before the split: group -> assets
 
 
 def quantity_of(name: str) -> str | None:
-    """Which limit a config name holds: effort, velocity or None."""
+    """Which value a config name holds: effort, velocity, armature or None."""
     text = name.lower()
+    if ARMATURE_NAME.fullmatch(text):
+        return "armature"
     tokens = re.split(r"[^a-z]+", text)
     if not ("limit" in text or "max" in tokens or text.startswith("max") or "_max" in text):
         return None
@@ -209,9 +223,15 @@ def _read_mjcf(path: Path, shown: str) -> Side:
                     side.unbounded[joint.name] = f"one <{act.tag}> actuator, no forcerange or ctrlrange"
                 else:
                     side.unbounded[joint.name] = f"one <{act.tag}> actuator, no forcerange, so its torque is not capped"
+            line = index.find(locate.Target("joint", joint.name))
+            side.entries.append(Entry("armature", joint.name, False, abs(joint.armature), "armature", line))
+            if joint.armature_set:
+                side.where[(joint.name, "armature")] = f"{shown}:{line} armature"
+            else:
+                side.where[(joint.name, "armature")] = f"{shown}:{line} armature not set (MuJoCo default 0)"
+                side.defaults[(joint.name, "armature")] = "not set, MuJoCo default"
             if sources:
                 value = min(v for v, _ in sources)
-                line = index.find(locate.Target("joint", joint.name))
                 side.entries.append(Entry("effort", joint.name, False, value, "effort", line))
                 how = "; ".join(f"{text} = {v:.6g}" for v, text in sources)
                 side.where[(joint.name, "effort")] = f"{shown}:{line} " + (how if len(sources) == 1 else f"smallest of {how}")
@@ -270,6 +290,32 @@ FORMULAS = {
     "angle_table": ("|tau| <= interp(q, joint_parameter_lookup[:, 0], joint_parameter_lookup[:, 2]) "
                     "(Isaac Lab RemotizedPDActuator; peak = the largest |torque| in the table; it states no no-load speed)"),
 }
+
+
+def _names_keyword(name: str) -> bool:
+    # ``dof_names`` / ``joint_names`` list the robot's joints; ``joint_names_expr`` is an actuator's regex
+    # selection, so an actuator config is not a robot config of its own.
+    text = name.lower()
+    return "name" in text and "expr" not in text and any(w in text for w in ("joint", "dof", "motor"))
+
+
+def _assets(statement: ast.AST, reader: pyread.Reader, module) -> list[tuple[str, str, int]]:
+    """The robot files a config statement loads: string values of ``urdf_file=``, ``xml_file=``,
+    ``file = ...`` (legged_gym ``class asset``) and similar, that end in a robot-file suffix."""
+    found = []
+    for node in ast.walk(statement):
+        pairs = []
+        if isinstance(node, ast.keyword) and node.arg:
+            pairs.append((node.arg, node.value))
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1:
+            pairs.append((_target_name(node.targets[0]) or "", node.value))
+        for name, value in pairs:
+            if not ASSET_FIELD.fullmatch(name):
+                continue
+            text = reader.fold(module, value)
+            if isinstance(text, str) and text.lower().endswith(ASSET_SUFFIXES):
+                found.append((name, text, value.lineno))
+    return found
 
 
 def _base_name(node: ast.AST) -> str:
@@ -356,15 +402,22 @@ def read_python(path: Path, shown: str, reader: pyread.Reader | None = None) -> 
         target_text = ast.unparse(target) if target is not None else ""
         calls = [n for n in ast.walk(statement) if isinstance(n, ast.Call)]
         actuators = [c for c in calls if any(k.arg == "joint_names_expr" for k in c.keywords)]
+        value = getattr(statement, "value", None)
+        # ``t1_23dof = RobotConfig(dof_names=[...], dof_effort_limit_list=[...], ...)`` (holosoma, 13 Dec 2026):
+        # a top-level call that names its joints is one robot config, so each is its own column.
+        named = isinstance(value, ast.Call) and target is not None and any(
+            k.arg and _names_keyword(k.arg) and pyread.strings(reader.fold(module, k.value)) is not None for k in value.keywords)
         whole = (isinstance(statement, ast.ClassDef)
                  or any(_call_name(c).endswith("ArticulationCfg") for c in calls)
                  or "actuators" in target_text.lower()
-                 or len(actuators) >= 2)
+                 or len(actuators) >= 2
+                 or named)
         if not whole:
             continue
         label = statement.name if isinstance(statement, ast.ClassDef) else (target_text or f"line {statement.lineno}")
         for inner in ast.walk(statement):
             group_of[id(inner)] = label
+        side.asset_groups[label] = _assets(statement, reader, module)
 
     def text(node: ast.AST, owner: pyread.Module | None = None) -> str:
         if owner is not None and owner is not module:
@@ -677,6 +730,7 @@ def _split(side: Side) -> list[Side]:
     groups = list(dict.fromkeys(e.group for e in sorted(side.entries, key=lambda e: e.line)))
     if len(groups) <= 1:
         side.group = groups[0] if groups else ""
+        side.assets = side.asset_groups.get(side.group, [])
         return [side]
     out = []
     for group in groups:
@@ -686,6 +740,7 @@ def _split(side: Side) -> list[Side]:
         part.not_read = [item for item in side.not_read if item.get("group", "") == group]
         part.curves = [c for c in side.curves if c.get("group", "") == group]
         part.scales = [c for c in side.scales if c.get("group", "") in ("", group)]
+        part.assets = side.asset_groups.get(group, [])
         out.append(part)
     stray = [item for item in side.not_read if item.get("group", "") not in groups]
     if stray:
@@ -828,8 +883,9 @@ def read_recorded(path: Path, shown: str) -> Side:
 # ------------------------------------------------------------------------------------------------
 # The comparison
 
-ROWS = ("effort", "velocity", "peak")  # "peak": a curve's peak torque, compared with the robot file's effort
-MODEL_QUANTITY = {"effort": "effort", "velocity": "velocity", "peak": "effort"}
+ROWS = ("effort", "velocity", "peak", "armature")  # "peak": a curve's peak torque, compared with the robot file's effort
+MODEL_QUANTITY = {"effort": "effort", "velocity": "velocity", "peak": "effort", "armature": "armature"}
+OPTIONAL = ("peak", "armature")  # rows shown only when a config states them
 
 
 def _model_value(side: Side, joint: str, quantity: str) -> float | None:
@@ -880,15 +936,25 @@ def check(model_path: Path, config_paths: list[Path], *, names: list[str] | None
     model = read_model(paths[0], shown[0])
     reader = pyread.Reader(root)
     sides = []
+    skipped: list[str] = []
     for path, label in zip(paths[1:], shown[1:]):
-        for side in read_config(path, label, reader):
+        found = read_config(path, label, reader)
+        loads = [s for s in found if any(Path(v.replace("\\", "/")).name == paths[0].name for _, v, _ in s.assets)]
+        if len(found) > 1 and loads:
+            # one file, several robot configs: compare the ones that load this model (13 Dec 2026, holosoma robot.py)
+            for side in found:
+                if side not in loads and side.assets:
+                    named = ", ".join(f"{v} ({side.source}:{line})" for _, v, line in side.assets)
+                    skipped.append(f"{side.file} loads {named}, not {paths[0].name}: not compared.")
+            found = [s for s in found if s in loads or not s.assets]
+        for side in found:
             if side.scales:
                 _apply_safety(side, path, model, paths[0], root)
             sides.append(side)
     sides += [read_recorded(path, path.name) for path in recorded]
     result = {
         "model": shown[0], "config_files": list(shown[1:]), "recorded_files": [p.name for p in recorded], "tolerance": TOLERANCE,
-        "units": dict(UNITS), "notes": list(model.notes), "columns": [], "joints": [], "curves": [],
+        "units": dict(UNITS), "notes": [*model.notes, *skipped], "columns": [], "joints": [], "curves": [],
         "counts": {"compared": 0, "differ": 0}, "exit_code": 0,
     }
     rows: dict[tuple[str, str], dict] = {}
@@ -908,6 +974,7 @@ def check(model_path: Path, config_paths: list[Path], *, names: list[str] | None
             for quantity in ROWS:
                 stated = _model_value(model, joint, MODEL_QUANTITY[quantity])
                 cell = {"file": side.file, "model": stated, "model_where": model.where.get((joint, MODEL_QUANTITY[quantity])),
+                        "model_note": model.defaults.get((joint, MODEL_QUANTITY[quantity])),
                         "config": None, "where": None, "field": None, "role": None, "ratio": None, "differs": None, "kind": "compare"}
                 hits = [e for e in side.entries if e.quantity == quantity and _matches(e, joint)]
                 if quantity == "peak" and hits and all(e.info for e in hits):
@@ -939,12 +1006,13 @@ def check(model_path: Path, config_paths: list[Path], *, names: list[str] | None
                         result["counts"]["compared"] += 1
                         result["counts"]["differ"] += int(cell["differs"])
                 elif (stated is not None and quantity in QUANTITIES
+                      and (quantity != "armature" or any(e.quantity == "armature" for e in side.entries))
                       and not any(_matches_any(item.get("patterns") or [], joint) for item in side.not_read)):
                     column["model_only"][quantity].append(joint)
                 rows[(joint, quantity)]["values"].append(cell)
         result["columns"].append(column)
     result["joints"] = [row for row in rows.values()
-                        if any(cell["config"] is not None or (cell["model"] is not None and row["quantity"] != "peak")
+                        if any(cell["config"] is not None or (cell["model"] is not None and row["quantity"] not in OPTIONAL)
                                for cell in row["values"])]
     result["exit_code"] = 1 if result["counts"]["differ"] else 0
     return result
@@ -995,14 +1063,18 @@ def _what(quantity: str, role: str | None) -> str:
     return f"{quantity} ({role})" if role else quantity
 
 
+def _subject(result: dict) -> str:
+    return "Limits and armature" if any(r["quantity"] == "armature" for r in result["joints"]) else "Limits"
+
+
 def summary(result: dict) -> str:
     counts = result["counts"]
     files = ", ".join(c["file"] for c in result["columns"])
     if counts["differ"]:
-        return (f"Limits in {result['model']} and {files} differ on {counts['differ']} of {counts['compared']} joint values "
+        return (f"{_subject(result)} in {result['model']} and {files} differ on {counts['differ']} of {counts['compared']} joint values "
                 "compared. This says where they differ, not which is right.")
     if counts["compared"]:
-        return f"Limits in {result['model']} and {files} agree within {TOLERANCE:.1%} on all {counts['compared']} joint values compared."
+        return f"{_subject(result)} in {result['model']} and {files} agree within {TOLERANCE:.1%} on all {counts['compared']} joint values compared."
     return f"No joint limit could be compared between {result['model']} and {files}."
 
 
@@ -1036,6 +1108,8 @@ def lines(result: dict) -> list[str]:
             field_text = f"{cell['field']}, " if cell.get("role") and cell.get("field") else ""
             where = f" ({field_text}{cell['where']})" if cell["where"] else ""
             stated = f"no limit ({cell['unbounded']})" if cell.get("unbounded") else _num(cell["model"])
+            if cell.get("model_note"):
+                stated += f" ({cell['model_note']})"
             out.append(f"  {mark:<8}{row['joint']} {_what(row['quantity'], cell.get('role'))}: {result['model']} {stated}, "
                        f"{cell['file']} {_num(cell['config'])}{where}{ratio}")
     if any(cell.get("kind") == "info" for row in result["joints"] for cell in row["values"]):
@@ -1047,14 +1121,19 @@ def lines(result: dict) -> list[str]:
         out.append(f"Curve ({curve['file']}): {curve['class']} at {curve['where']}{cls}, joints {', '.join(curve['joints']) or '?'}: {numbers}")
         out.append(f"  read as {curve['formula']}")
     for (label, quantity), count in unstated.items():
-        out.append(f"{label}: {count} {quantity} values not compared ({result['model']} states no {quantity} limit for those joints)")
+        if quantity == "armature":
+            out.append(f"{label}: {count} armature values not compared ({result['model']} is a URDF: URDF has no armature element, "
+                       "so the simulator takes armature from the config)")
+        else:
+            out.append(f"{label}: {count} {quantity} values not compared ({result['model']} states no {quantity} limit for those joints)")
     for column in result["columns"]:
         label = column["file"]
         if column["config_only"]:
             out.append(f"In {label} only (matches no joint in {result['model']}): {', '.join(column['config_only'])}")
         for quantity, joints in column["model_only"].items():
             if joints:
-                out.append(f"No {quantity} limit for these joints in {label}: {', '.join(joints)}")
+                what = "armature" if quantity == "armature" else f"{quantity} limit"
+                out.append(f"No {what} for these joints in {label}: {', '.join(joints)}")
         for item in column["ambiguous"]:
             keys = ", ".join(f"{e['key']}={e['value']:g} ({e['where']})" for e in item["entries"])
             out.append(f"Not compared, {item['joint']} {item['quantity']} is matched by keys with different values in {label}: {keys}")
@@ -1072,7 +1151,7 @@ def lines(result: dict) -> list[str]:
 # The row in a model report (--limits-config)
 
 ROW_RULE = {
-    "rule": "per-joint effort and velocity limits in the robot file and each --limits-config agree within 0.5%",
+    "rule": "per-joint effort and velocity limits (and armature, where a config states it) in the robot file and each --limits-config agree within 0.5%",
     "source": "robocad-check limits (it says where they differ, not which is right)",
 }
 

@@ -24,6 +24,7 @@ Some findings name their cause directly:
 - A xacro that reads a launch argument it never declares (`$(arg X)` with no `<xacro:arg name="X" default="...">`) says how a ROS launch file passes it, instead of only the parser's error.
 - `rest_outside_limits` on an MJCF also judges each `<key>`: a keyframe that starts a limited joint outside its own range (by more than 1% of the range) turns the row to warn and names the key and joints.
 - `inertia_units` lists a link with mass but an all-zero inertia under `no_inertia` (`inertia_zeroish` names it) rather than calling it a unit error, and prints each flagged link's ratio.
+- `limits` compares armature too: a training config's `dof_armature_list = [0.03] * 23` against an MJCF that sets 0.05 on 8 joints and nothing (0) on the other 15 reports all 23 (see Joint limits against training configs). A top-level `NAME = RobotConfig(dof_names=[...], ...)` is its own column, and only the column that loads the model is compared.
 - In a folder scan, two models of the same robot (files sharing at least 3 link names, and at least half of the smaller file's) with a link mass one digit apart (2.2556 kg in one, 0.2556 kg in the other) each get a `sibling_mass_typo` info row naming the other file. `--compare` then compares every link mass of the pair.
 
 ## Check every pull request: copy one file
@@ -239,6 +240,8 @@ Per joint and quantity (effort, velocity) it gives the robot file's value, each 
 - humanoid-gym style `class safety: torque_limit = 0.85` is read as a training clip: that factor times the effort of the URDF its `asset.file` names (found inside `--root`), shown as its own column.
 - An MJCF joint driven by one actuator with no `forcerange` (a position actuator, or a motor with no `ctrlrange`) shows "no limit" and counts as a difference against a config that caps its torque.
 - Computed at run time, listed as "computed at run time: not read" with file and line, never zero and never the default written in the code: a call to any other function, `os.environ` / `os.getenv`, a file read.
+- Armature (rotor inertia added to a joint), when a config states it: Isaac Lab's actuator `armature=` (a number or a dict of regular expressions), and names `armature`, `dof_armature_list`, `joint_armature` (a dict, or a list paired with the joint names). Against an MJCF joint's `armature`, read through default classes; a joint with no `armature` is MuJoCo's default 0 and shown as "0 (not set, MuJoCo default)", so a config that trains with armature on it differs. URDF has no armature element: the config's values are listed as not compared. Armature rows appear only for configs that state armature; a config that does and differs now exits 1.
+- When one file holds several robot configs that each load a robot file (`urdf_file=`, `xml_file=`, legged_gym `asset.file`), only the configs that load the model you pass are compared; the others are named in a note with the file they load.
 
 ### Torque–speed curves
 
