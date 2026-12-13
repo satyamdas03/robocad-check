@@ -728,6 +728,35 @@ def _apply_safety(side: Side, config_path: Path, model: Side, model_path: Path, 
         side.notes.append(note)
 
 
+def _places(value: float) -> int:
+    """Decimal places of the shortest text that reads back as ``value`` (``repr``): 2.5 -> 1, 85.0 -> 0, 1e-05 -> 5."""
+    text = repr(float(value)).lower()
+    if "e" in text:
+        mantissa, exponent = text.split("e")
+        digits = len(mantissa.split(".")[1]) if "." in mantissa else 0
+        return max(0, digits - int(exponent))
+    whole, _, frac = text.partition(".")
+    return 0 if frac in ("", "0") else len(frac)
+
+
+def _rounding(model: float, config: float) -> dict | None:
+    """0.1.11: when the value written to fewer decimal places is the other rounded to that many places
+    (half up or half to even), the two differ only by how they were written: ``{"value": the more precise
+    value, "places": n}``. A label only; the row still counts as a difference. None when rounding gives 0
+    (any small value rounds to 0) or the places are equal."""
+    from decimal import ROUND_HALF_EVEN, ROUND_HALF_UP, Decimal
+
+    a, b = (float(model), _places(model)), (float(config), _places(config))
+    (precise, many), (coarse, few) = (a, b) if a[1] > b[1] else (b, a)
+    if many == few or coarse == 0.0:
+        return None
+    step = Decimal(1).scaleb(-few)
+    exact = Decimal(repr(precise))
+    if any(float(exact.quantize(step, rounding=mode)) == coarse for mode in (ROUND_HALF_UP, ROUND_HALF_EVEN)):
+        return {"value": precise, "places": few}
+    return None
+
+
 def _split(side: Side) -> list[Side]:
     """One column per top-level config when a Python file holds several (each ``X_CFG.actuators = {...}``
     or ``X = ArticulationCfg(...)`` is its own robot config); one column otherwise."""
@@ -1008,6 +1037,8 @@ def check(model_path: Path, config_paths: list[Path], *, names: list[str] | None
                     elif stated is not None:
                         cell["ratio"] = first.value / stated if stated else None
                         cell["differs"] = abs(first.value / stated - 1.0) > TOLERANCE if stated else first.value != 0.0
+                        if cell["differs"]:
+                            cell["rounding"] = _rounding(stated, first.value)
                         result["counts"]["compared"] += 1
                         result["counts"]["differ"] += int(cell["differs"])
                 elif (stated is not None and quantity in QUANTITIES
@@ -1119,8 +1150,14 @@ def lines(result: dict) -> list[str]:
             stated = f"no limit ({cell['unbounded']})" if cell.get("unbounded") else _num(cell["model"])
             if cell.get("model_note"):
                 stated += f" ({cell['model_note']})"
+            rounded = ""
+            if cell.get("rounding"):
+                places = cell["rounding"]["places"]
+                coarse = cell["config"] if cell["rounding"]["value"] == cell["model"] else cell["model"]
+                rounded = (f"  ({_num(cell['rounding']['value'])} rounded to {places} decimal place{'s' if places != 1 else ''} "
+                           f"is {_num(coarse)})")
             out.append(f"  {mark:<8}{row['joint']} {_what(row['quantity'], cell.get('role'))}: {result['model']} {stated}, "
-                       f"{cell['file']} {_num(cell['config'])}{where}{ratio}")
+                       f"{cell['file']} {_num(cell['config'])}{where}{ratio}{rounded}")
     info_roles = {cell.get("role") for row in result["joints"] for cell in row["values"] if cell.get("kind") == "info"}
     if ROLES["peak"] in info_roles:
         out.append("info rows: a DC motor's peak torque (saturation_effort) is shown, not counted: a peak above the clip is by design.")

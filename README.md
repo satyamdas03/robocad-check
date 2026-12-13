@@ -229,7 +229,7 @@ robocad-check --limits-config cfg/go2_cfg.py              # the same as a config
 robocad-check limits go2.urdf --recorded limits_recorded.json   # what your simulator actually loaded
 ```
 
-Per joint and quantity (effort, velocity) it gives the robot file's value, each config's value with its file and line, and the ratio (config / model); values differ when the ratio is off 1 by more than 0.5%. It says where they differ, not which is right.
+Per joint and quantity (effort, velocity) it gives the robot file's value, each config's value with its file and line, and the ratio (config / model); values differ when the ratio is off 1 by more than 0.5%. It says where they differ, not which is right. When the value written with fewer decimal places is the other one rounded to that many places (2.45 and 2.5), the row says so; it still counts as a difference.
 
 - URDF: `<limit effort velocity>`.
 - MJCF, read with default classes as MuJoCo does: the smallest of the joint's `actuatorfrcrange`, an actuator's `forcerange` times `|gear|`, and, for a motor-type actuator (force = gain x control), `ctrlrange` times `|gear x gain|`. A position or velocity actuator's `ctrlrange` is a target, never read as a torque. MJCF states no velocity limit.
