@@ -11,7 +11,12 @@ Shipped (``ORDER``):
   skipped though every range was read), so the row is pass there, not skipped.
 * ``inertia_placeholder`` - (a) a link with mass <= 0 that still states a non-zero tensor; (b) a link
   above 1 g that names a visual mesh and whose tensor is a round placeholder: products zero, the
-  three diagonal terms equal, and that value a power of ten no larger than 1e-2.
+  three diagonal terms equal, and that value a power of ten no larger than 1e-2. A (b) tensor below
+  what any body of that mass can have (``inertia_floor``: trace under a solid osmium ball's) is ``fail``,
+  not ``warn`` (0.1.17, 15 Dec 2026: HEBI's rigid-body default 0.001 on 5 to 30 kg bodies).
+* ``name_chars``          - a link or joint name holding a quote mark, ``<``, ``>``, ``&``, a backtick, a
+  control character, or leading / trailing spaces: usually an XML escape that went wrong (0.1.17,
+  HEBI arm kits ``J2A_shoulder1&quot;``). A space inside a name is left alone (MuJoCo reads it).
 
 Off (``OFF``, kept behind their tests, not emitted; spec call 1, see
 ``benchmarks/gaps_precision/REVIEW.md``):
@@ -57,13 +62,22 @@ from robocad_check._vendor.model_checks import CheckResult, ModelJoint, ModelLin
 # Rows that ship. ``OFF`` rows stay in code behind their tests but are not emitted (spec call 1):
 # on the R5 precision run each flagged a real file that could not be called wrong from the file
 # alone (benchmarks/gaps_precision/REVIEW.md). ``include_off=True`` runs them.
-ORDER = ("limits_zero_range", "inertia_placeholder")
+ORDER = ("limits_zero_range", "inertia_placeholder", "name_chars")
 OFF = ("inertia_mirror", "inertia_frame")
 
 RANGE_TOL = 1e-9  # rad for revolute, m for prismatic
 ROUND_MAX = 1e-2  # largest round placeholder value, kg m^2
 PART_MASS_MIN = 1e-3  # kg: (b) applies to links above 1 g (mass_tiny's line) that name a visual mesh
 EQUAL_REL = 1e-12  # diagonal terms equal within this, relative
+DENSEST = 22590.0  # kg/m^3, osmium: the densest element, so the floor below holds for any real part
+NAME_BAD = re.compile(r"[\"'<>&`\x00-\x1f\x7f]")
+
+
+def inertia_floor(mass: float) -> float:
+    """The smallest trace (Ixx + Iyy + Izz about the centre of mass) any body of this mass can have:
+    a solid ball of the densest element. trace = 2 * integral(r^2 dm), least for a ball, 6/5 m R^2."""
+    radius = (3.0 * mass / (4.0 * math.pi * DENSEST)) ** (1.0 / 3.0)
+    return 1.2 * mass * radius * radius
 
 
 def _is_mjcf(path: str | Path) -> bool:
@@ -174,7 +188,7 @@ def check_inertia_placeholder(model: RobotModel) -> CheckResult:
     convention and are not flagged. MJCF bodies carry no mesh list in the reader, so (b) is URDF
     only."""
     threshold = {
-        "rule": "no tensor on a link with mass <= 0; no round placeholder (products 0, diagonal equal, a power of ten <= 1e-2) on a link above 1 g that names a visual mesh",
+        "rule": "no tensor on a link with mass <= 0; no round placeholder (products 0, diagonal equal, a power of ten <= 1e-2) on a link above 1 g that names a visual mesh; fail when that placeholder's trace is below a solid osmium ball's of the same mass",
         "source": "placeholder values left in exported files",
     }
     examined = 0
@@ -194,11 +208,26 @@ def check_inertia_placeholder(model: RobotModel) -> CheckResult:
             continue
         value = _round_placeholder(link.inertia_diag, link.inertia_offdiag)
         if value is not None:
-            round_values.append({"link": name, "value": value})
+            floor = inertia_floor(mass)
+            item = {"link": name, "value": value}
+            if 3.0 * value < floor:
+                item.update({"mass_kg": mass, "floor_trace_kg_m2": floor, "times_below": floor / (3.0 * value)})
+            round_values.append(item)
     measured = {"examined": examined, "zero_mass_tensor": zero_mass, "round_placeholder": round_values}
     if examined == 0:
         return _result("inertia_placeholder", "skipped", measured, threshold, "No link states an inertial, so placeholder inertia was not checked.")
     flagged = len(zero_mass) + len(round_values)
+    impossible = [item for item in round_values if "times_below" in item]
+    if impossible:
+        listed = ", ".join(f"{item['link']} ({item['mass_kg']:g} kg, {item['times_below']:.3g}x too small)" for item in impossible)
+        return _result(
+            "inertia_placeholder",
+            "fail",
+            measured,
+            threshold,
+            f"{flagged} link(s) carry a placeholder inertia; {len(impossible)} of them less than any body of that mass can have, "
+            f"even a solid ball of the densest metal: {listed}. Recompute it from the CAD solid.",
+        )
     if flagged:
         return _result(
             "inertia_placeholder",
@@ -208,6 +237,34 @@ def check_inertia_placeholder(model: RobotModel) -> CheckResult:
             f"{flagged} link(s) carry a placeholder inertia: a tensor on a link with no mass, or one round value on every axis. Recompute it from the CAD solid.",
         )
     return _result("inertia_placeholder", "pass", measured, threshold, "No link carries a placeholder inertia.")
+
+
+# ------------------------------------------------------------------------------------------------
+# name_chars
+
+def check_name_chars(model: RobotModel) -> CheckResult:
+    """A link or joint name with a quote mark, ``<``, ``>``, ``&``, a backtick, a control character, or
+    leading / trailing whitespace. Such a name parses, but tools that write it back into XML, a TF
+    frame or a Python string (xacro, ROS, exporters) break on it; it is usually an escape gone wrong."""
+    threshold = {
+        "rule": "no link or joint name holds a quote mark, <, >, &, a backtick, a control character, or leading or trailing spaces",
+        "source": "names that survive parsing but break tools that write them back out",
+    }
+    names = [("link", name) for name in model.links] + [("joint", joint.name) for joint in model.joints]
+    bad = [{"kind": kind, "name": name} for kind, name in names if NAME_BAD.search(name) or name != name.strip()]
+    measured = {"examined": len(names), "bad_names": bad}
+    if not names:
+        return _result("name_chars", "skipped", measured, threshold, "No named link or joint, so names were not checked.")
+    if bad:  # the names stay in measured: echoed into a sentence they could carry markup into a report
+        return _result(
+            "name_chars",
+            "warn",
+            measured,
+            threshold,
+            f"{len(bad)} link or joint name(s) hold a quote mark, angle bracket, ampersand, backtick, control character or edge space. "
+            "Often an XML escape gone wrong (&quot; left in a name); rename them so tools that write names back out do not break.",
+        )
+    return _result("name_chars", "pass", measured, threshold, f"All {len(names)} link and joint names are plain.")
 
 
 # ------------------------------------------------------------------------------------------------
@@ -1315,7 +1372,7 @@ def run_gaps(
             for check_id in ids
         ]
     mimic = frozenset(item["name"] for item in (frames or {}).get("joints", []) if item.get("mimic"))
-    rows = [check_limits_zero_range(model, mimic), check_inertia_placeholder(model)]
+    rows = [check_limits_zero_range(model, mimic), check_inertia_placeholder(model), check_name_chars(model)]
     if include_off:
         rows += [check_inertia_mirror(model, frames), check_inertia_frame(model, frames, boxes, mesh_boxes)]
     return rows

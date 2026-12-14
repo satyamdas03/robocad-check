@@ -62,6 +62,8 @@ def targets(row: dict) -> list[Target]:
         "mass_ratio": lambda: joint(_field(m.get("pairs"), "joint")),
         "limits_zero_range": lambda: joint(_names(m.get("joints"))),
         "inertia_placeholder": lambda: link(_names(m.get("zero_mass_tensor")) + _field(m.get("round_placeholder"), "link")),
+        "name_chars": lambda: [Target(f["kind"], f["name"]) for f in m.get("bad_names") or []
+                               if isinstance(f, dict) and f.get("kind") in ("link", "joint") and isinstance(f.get("name"), str)],
         "inertia_mirror": lambda: link([n for f in m.get("flagged") or [] if isinstance(f, dict) for n in _names([f.get("left"), f.get("right")])]),
         "inertia_frame": lambda: link(_field(m.get("links"), "link")),
         "collision_duplicate": lambda: link(_field(m.get("duplicates"), "link")),

@@ -1823,8 +1823,8 @@ class _PyParser:
 def _bool_literal(value):
     """A macro argument written ``True`` / ``False`` (any case xacro reads: True, true, False, false)
     is the boolean, as ROS xacro's ``_eval_literal`` makes it, so ``${arg == True}`` holds. The
-    value is the one the global ``True`` / ``False`` have here (1 / 0). 0.1.13, 13 Dec 2026: LimX
-    PF_P441A ``leg.xacro`` passes ``mirror_STL="True"`` and tests ``${(mirror_STL == True)}``."""
+    value is the one the global ``True`` / ``False`` have here (1 / 0). 0.1.13, 13 Dec 2026: a legged
+    robot's ``leg.xacro`` passes ``mirror_STL="True"`` and tests ``${(mirror_STL == True)}``."""
     if isinstance(value, str):
         if value in ("True", "true"):
             return 1.0
