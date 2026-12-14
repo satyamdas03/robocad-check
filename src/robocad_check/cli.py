@@ -325,6 +325,12 @@ def limits_main(argv: list[str]) -> int:
     parser.add_argument("--entry", default=None, metavar="PATH", help="the training script: tag each file on the training path or not (read, never run)")
     parser.add_argument("--task", default=None, metavar="NAME", help="with --entry: the registered task the run trains (Isaac Lab id or legged_gym name)")
     parser.add_argument("--root", default=".", help="the repository a config's imports and the --entry walk stay inside (default: .)")
+    parser.add_argument("--sim-dt", type=float, default=None, metavar="S",
+                        help="the training physics step in seconds, when the config files do not set it (Isaac Lab env base class)")
+    parser.add_argument("--decimation", type=float, default=None, metavar="N",
+                        help="physics steps per policy step in training, when the config files do not set it")
+    parser.add_argument("--mujoco-decimation", type=float, default=None, metavar="N",
+                        help="physics steps per policy step in your MuJoCo runner (an MJCF model's timestep times this is its policy period)")
     parser.add_argument("--json", dest="json_out", default=None, metavar="PATH", help="write the result as JSON here")
     parser.add_argument("-q", "--quiet", action="store_true")
     args = parser.parse_args(argv)
@@ -333,7 +339,8 @@ def limits_main(argv: list[str]) -> int:
         return 2
     try:
         result = limits.check(Path(args.model), [Path(c) for c in args.configs], root=Path(args.root),
-                              recorded=[Path(r) for r in args.recorded])
+                              recorded=[Path(r) for r in args.recorded], sim_dt=args.sim_dt, decimation=args.decimation,
+                              mujoco_decimation=args.mujoco_decimation)
         if args.entry:
             walk = trainpath.walk(Path(args.entry), Path(args.root), args.task)
             limits.tag(result, walk, Path(args.model), [Path(c) for c in args.configs])

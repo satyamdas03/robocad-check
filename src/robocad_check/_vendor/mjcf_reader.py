@@ -11,6 +11,12 @@ actuators. ``RoboCAD-web/src/model/mjcf.ts`` is the TypeScript mirror.
 geom sizes and placements, masses, inertias, joint ranges, start values), so a reading mistake here
 shows up as a failing test, not as a wrong number on the page.
 
+``read_mjcf(path, follow_includes=True)`` first splices every ``<include file=...>`` in, as MuJoCo does
+(the file is looked up from the main file's folder, then from the including file's, which is what
+MuJoCo 3.11 does; a loop, a missing file, a file outside the allowed folder or more than
+``MAX_INCLUDES`` files is an error, not a guess). ``MjcfDoc.files`` then lists every file read. The
+default stays ``follow_includes=False``: the website reads one dropped file and must agree.
+
 What the reader does not follow is listed in ``MjcfDoc.unsupported`` (``<include>``, ``<frame>``,
 ``<replicate>``, ``<attach>``, ``<composite>``, ``<flexcomp>`` and the compiler options that rewrite
 masses or frames). A caller that needs a number from a file with any of those must skip, not guess.
@@ -250,6 +256,11 @@ class MjcfDoc:
     unsupported: list[str] = field(default_factory=list)
     error: str | None = None
     actuators: list[MjActuator] = field(default_factory=list)
+    files: list[Path] = field(default_factory=list)  # follow_includes: the main file, then each file spliced in
+    timestep: float = 0.002  # <option timestep>, MuJoCo's default 0.002 s when no option sets it
+    timestep_set: bool = False
+    integrator: str = "Euler"  # <option integrator>, MuJoCo's default Euler
+    eulerdamp: bool = True  # <option><flag eulerdamp>: Euler integrates joint damping implicitly unless disabled
 
     def body_name(self, index: int) -> str:
         return self.bodies[index].name or f"body_{index}"
@@ -385,11 +396,89 @@ def _actuator(tag: str, attrs: dict[str, str], chain: list[tuple[str, dict[str, 
     return act
 
 
-def read_mjcf(path: str | Path) -> MjcfDoc:
-    """Read an MJCF file's bodies, geoms, inertials, joints, meshes and keyframes from its XML."""
+MAX_INCLUDES = 200
+
+
+class IncludeError(Exception):
+    """An <include> the reader will not splice in: the message says which and why."""
+
+
+def _inside(path: Path, folder: Path) -> bool:
+    try:
+        path.relative_to(folder)
+        return True
+    except ValueError:
+        return False
+
+
+def expand_includes(path: str | Path, allowed: str | Path | None = None):
+    """The XML root of ``path`` with every ``<include file=...>`` replaced by the children of the file's
+    ``<mujoco>`` root, recursively, and the list of files read (main file first). A name is looked up
+    from the main file's folder, then from the including file's (MuJoCo 3.11). ``allowed``: the folder
+    every file must sit in (default: the main file's folder). Raises IncludeError."""
+    main = Path(path).resolve()
+    base = main.parent
+    limit = Path(allowed).resolve() if allowed is not None else base
+    files = [main]
+
+    def resolve(name: str, including: Path) -> Path:
+        name = name.replace("\\", "/")
+        for folder in (base, including.parent):
+            candidate = (folder / name).resolve()
+            if candidate.is_file():
+                if not _inside(candidate, limit):
+                    raise IncludeError(f"{including.name}: included file {name} is outside {limit.name}/: not read")
+                return candidate
+        raise IncludeError(f"{including.name}: included file {name} not found")
+
+    def splice(element, source: Path, stack: tuple[Path, ...]) -> None:
+        i = 0
+        while i < len(element):
+            child = element[i]
+            if child.tag != "include":
+                splice(child, source, stack)
+                i += 1
+                continue
+            name = child.get("file")
+            if not name:
+                raise IncludeError(f"{source.name}: an <include> has no file attribute")
+            target = resolve(name, source)
+            if target in stack:
+                raise IncludeError(f"{source.name}: {name} includes itself through {' -> '.join(p.name for p in stack)}")
+            if len(files) >= MAX_INCLUDES:
+                raise IncludeError(f"more than {MAX_INCLUDES} included files: not read")
+            try:
+                sub = ET.parse(str(target)).getroot()
+            except Exception as exc:
+                raise IncludeError(f"{name}: {type(exc).__name__}: {exc}") from None
+            if sub.tag != "mujoco":
+                raise IncludeError(f"{name}: root element is <{sub.tag}>, not <mujoco>")
+            files.append(target)
+            splice(sub, target, (*stack, target))
+            parts = list(sub)
+            element.remove(child)
+            for offset, part in enumerate(parts):
+                element.insert(i + offset, part)
+            i += len(parts)
+
+    root = ET.parse(str(main)).getroot()
+    splice(root, main, (main,))
+    return root, files
+
+
+def read_mjcf(path: str | Path, *, follow_includes: bool = False, allowed: str | Path | None = None) -> MjcfDoc:
+    """Read an MJCF file's bodies, geoms, inertials, joints, meshes and keyframes from its XML.
+    ``follow_includes``: splice ``<include>`` files in first (see ``expand_includes``)."""
     doc = MjcfDoc()
     try:
-        root = ET.parse(str(path)).getroot()
+        if follow_includes:
+            root, doc.files = expand_includes(path, allowed)
+        else:
+            root = ET.parse(str(path)).getroot()
+            doc.files = [Path(path)]
+    except IncludeError as exc:
+        doc.error = str(exc)
+        return doc
     except Exception as exc:
         doc.error = f"{type(exc).__name__}: {exc}"
         return doc
@@ -433,6 +522,15 @@ def _read_root(root, doc: MjcfDoc) -> MjcfDoc:
             if value is not None and (bad is None or value == bad):
                 doc.unsupported.append(f'compiler {attr}="{value}"')
     angle = (math.pi / 180.0) if angle_degree else 1.0
+    for option in root.findall("option"):  # a later <option> overrides an earlier one, as in MuJoCo
+        if option.get("timestep") is not None:
+            doc.timestep = _num(option.get("timestep"), doc.timestep)
+            doc.timestep_set = True
+        if option.get("integrator") is not None:
+            doc.integrator = option.get("integrator")
+        for flag in option.findall("flag"):
+            if flag.get("eulerdamp") is not None:
+                doc.eulerdamp = flag.get("eulerdamp") != "disable"
 
     defaults = _Defaults()
     defaults.classes["main"] = {}

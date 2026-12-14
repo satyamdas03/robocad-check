@@ -1,5 +1,5 @@
-"""``robocad-check limits MODEL CONFIG [CONFIG...]``: per-joint effort and velocity limits, robot file
-against training configs (or another robot file).
+"""``robocad-check limits MODEL CONFIG [CONFIG...]``: per-joint effort and velocity limits, armature and
+drive gains, robot file against training configs (or another robot file).
 
 It says where the files differ, never which is right.
 
@@ -11,13 +11,20 @@ What is read (nothing is run: Python is read with ``ast``, YAML with ``yaml.comp
   - an actuator's ``forcerange`` times ``|gear|``, when force-limited;
   - for a motor-type actuator (force = gain x control, no bias), ``ctrlrange`` times ``|gear x gain|``.
   A position or velocity actuator's ``ctrlrange`` is a target, not a force, and is never read as one.
+  ``<include>`` files are spliced in first, as MuJoCo does (0.1.18); each value names the file it sits in.
+  Drive gains (0.1.18): one position-type actuator gives stiffness = kp x gear^2 and damping = the joint's
+  damping + kv x gear^2 (Isaac Lab's drive damping is a velocity gain; MuJoCo adds joint damping and kv). A
+  ``<motor>`` actuator or none leaves the gains to controller code: not compared, with that reason. A kv from
+  ``dampratio`` is not read. ``<option timestep>`` gives the physics step.
   A joint driven by more than one actuator is named and its actuator limits are not combined. MJCF has
   no velocity limit, so velocity is "not stated".
 * Python training configs:
   - Isaac Lab actuator configs (any ``...Cfg(...)`` call with ``joint_names_expr``, e.g. ``DCMotorCfg``):
     ``effort_limit`` / ``effort_limit_sim`` / ``velocity_limit`` / ``velocity_limit_sim`` (and the
     ``joint_effort_limit`` / ``joint_velocity_limit`` names ``gen-cfg`` writes). A value may be a number,
-    a module constant, or a dict of regular expressions to numbers.
+    a module constant, or a dict of regular expressions to numbers. ``stiffness`` and ``damping`` are the
+    drive's PD gains (0.1.18). ``sim.dt`` / ``SimulationCfg(dt=...)`` and ``decimation`` set as numbers in a
+    config give the training physics step and policy period (``--sim-dt`` / ``--decimation`` otherwise).
   - dicts of joint name (or regular expression) to number assigned to a name that says effort, torque,
     velocity, vel or speed together with limit or max (``torque_limits = {...}``, legged_gym style).
   - lists of numbers under such a name, paired with a ``joint_names`` list of the same length in the
@@ -56,9 +63,12 @@ from robocad_check import default_pose, isaac_cfg, locate, pyread
 from robocad_check._vendor import mjcf_reader
 
 TOLERANCE = 0.005  # relative: configs round to a few digits
-QUANTITIES = ("effort", "velocity", "armature")
+QUANTITIES = ("effort", "velocity", "armature", "stiffness", "damping")
 UNITS = {"effort": "N m (N for a slide joint)", "velocity": "rad/s (m/s for a slide joint)",
-         "armature": "kg m^2 (kg for a slide joint): rotor inertia added to the joint"}
+         "armature": "kg m^2 (kg for a slide joint): rotor inertia added to the joint",
+         "stiffness": "N m/rad (N/m for a slide joint): position gain of the joint's drive",
+         "damping": "N m s/rad (N s/m for a slide joint): velocity gain of the drive; in MuJoCo, joint damping plus the actuator's kv"}
+GAINS = ("stiffness", "damping")
 MODEL_SUFFIXES = (".urdf", ".xml", ".mjcf")
 YAML_SUFFIXES = (".yaml", ".yml")
 ISAAC_FIELDS = {  # Isaac Lab before and after the actuator_* / joint_* renames
@@ -66,6 +76,7 @@ ISAAC_FIELDS = {  # Isaac Lab before and after the actuator_* / joint_* renames
     "velocity_limit": "velocity", "actuator_velocity_limit": "velocity", "velocity_limit_sim": "velocity",
     "joint_velocity_limit": "velocity",
     "armature": "armature",
+    "stiffness": "stiffness", "damping": "damping",  # 0.1.18: the drive's PD gains
 }
 # A name that holds armature values: ``armature``, ``dof_armature_list``, ``joint_armature``. Names with more
 # words (``armature_range``, ``armature_randomization``, ``apply_dof_armature_in_isaacgym``) are not values.
@@ -116,6 +127,8 @@ class Side:
     defaults: dict = field(default_factory=dict)
     # Python: the robot files a config loads ([(field, value, line)]), to compare only the config that loads the model
     assets: list = field(default_factory=list)
+    driven: set = field(default_factory=set)  # MJCF: joints an actuator drives (a passive linkage joint is not expected in a config)
+    timing: dict = field(default_factory=dict)  # MJCF: {"timestep", "set", "where"}; Python: {"dt", "decimation"} -> (value, where)
     asset_groups: dict = field(default_factory=dict)  # Python, before the split: group -> assets
 
 
@@ -156,12 +169,13 @@ def _matches(entry: Entry, name: str) -> bool:
 # ------------------------------------------------------------------------------------------------
 # Robot files
 
-def read_model(path: Path, shown: str) -> Side:
+def read_model(path: Path, shown: str, allowed: Path | None = None) -> Side:
+    """``allowed``: the folder an MJCF's included files must sit in (default: the model's folder)."""
     suffix = path.suffix.lower()
     if suffix == ".urdf":
         return _read_urdf(path, shown)
     if suffix in (".xml", ".mjcf"):
-        return _read_mjcf(path, shown)
+        return _read_mjcf(path, shown, allowed)
     raise UsageError(f"{shown}: the first file must be a .urdf or an MJCF .xml")
 
 
@@ -186,15 +200,67 @@ def _read_urdf(path: Path, shown: str) -> Side:
     return side
 
 
-def _read_mjcf(path: Path, shown: str) -> Side:
+class _FileLines:
+    """Joint lines across an MJCF and the files it includes: the first file that defines the joint."""
+
+    def __init__(self, files: list[Path], shown: str):
+        self.files = files
+        self.shown = shown
+        self.indexes: dict[Path, locate.LineIndex] = {}
+
+    def label(self, file: Path) -> str:
+        if file == self.files[0]:
+            return self.shown
+        try:
+            return file.relative_to(self.files[0].parent).as_posix()
+        except ValueError:
+            return file.name
+
+    def find(self, joint: str) -> tuple[str, int]:
+        for file in self.files:
+            if file not in self.indexes:
+                self.indexes[file] = _lines(file, "mjcf")
+            index = self.indexes[file]
+            if ("joint", joint) in index._elements:
+                return self.label(file), index.find(locate.Target("joint", joint))
+        return self.shown, 1
+
+    def actuator(self, joint: str) -> str | None:
+        """Where the actuator element naming ``joint`` sits ("file:line"), or None."""
+        pattern = re.compile(r"<(position|general|motor|velocity|intvelocity|damper|cylinder|muscle|adhesion)\b[^>]*\bjoint\s*=\s*[\"']"
+                             + re.escape(joint) + r"[\"']")
+        for file in self.files:
+            for number, text in enumerate(file.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                if pattern.search(text) and not text.lstrip().startswith("<!--"):
+                    return f"{self.label(file)}:{number}"
+        return None
+
+    def option(self) -> tuple[str, int]:
+        """Where the last <option timestep=...> sits."""
+        found = (self.shown, 0)
+        for file in self.files:
+            for number, text in enumerate(file.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                if re.search(r"<option\b[^>]*\btimestep\s*=", text) and "<!--" not in text:
+                    found = (self.label(file), number)
+        return found
+
+
+def _read_mjcf(path: Path, shown: str, allowed: Path | None = None) -> Side:
     from robocad_check import xmlstrict
 
     with xmlstrict.lenient_reading():
-        doc = mjcf_reader.read_mjcf(path)
-        index = _lines(path, "mjcf")
+        doc = mjcf_reader.read_mjcf(path, follow_includes=True, allowed=allowed)
     if doc.error:
         raise UsageError(f"cannot read {shown}: {doc.error}")
+    files = [Path(f) for f in doc.files] or [Path(path)]
+    finder = _FileLines(files, shown)
     side = Side(file=shown, kind="mjcf", source=shown)
+    if len(files) > 1:
+        side.notes.append(f"{shown} includes {len(files) - 1} file(s), read as MuJoCo splices them: "
+                          + ", ".join(finder.label(f) for f in files[1:]) + ".")
+    where, line = finder.option()
+    side.timing = {"timestep": doc.timestep, "set": doc.timestep_set, "integrator": doc.integrator, "eulerdamp": doc.eulerdamp,
+                   "where": f"{where}:{line}" if doc.timestep_set else "no <option timestep>, MuJoCo's default"}
     if doc.unsupported:
         side.notes.append(
             f"{shown} uses {', '.join(doc.unsupported)}, which the reader does not follow: a joint defined there is "
@@ -213,6 +279,8 @@ def _read_mjcf(path: Path, shown: str) -> Side:
             if joint.actfrc_limited:
                 sources.append((max(abs(v) for v in joint.actfrc_range), "joint actuatorfrcrange"))
             actuators = driving.get(joint.name, [])
+            if actuators:
+                side.driven.add(joint.name)
             if len(actuators) > 1:
                 side.notes.append(f"{joint.name} is driven by {len(actuators)} actuators; their limits are not combined.")
             elif actuators:
@@ -229,19 +297,44 @@ def _read_mjcf(path: Path, shown: str) -> Side:
                     side.unbounded[joint.name] = f"one <{act.tag}> actuator, no forcerange or ctrlrange"
                 else:
                     side.unbounded[joint.name] = f"one <{act.tag}> actuator, no forcerange, so its torque is not capped"
-            line = index.find(locate.Target("joint", joint.name))
+            file_label, line = finder.find(joint.name)
             side.entries.append(Entry("armature", joint.name, False, abs(joint.armature), "armature", line))
             if joint.armature_set:
-                side.where[(joint.name, "armature")] = f"{shown}:{line} armature"
+                side.where[(joint.name, "armature")] = f"{file_label}:{line} armature"
             else:
-                side.where[(joint.name, "armature")] = f"{shown}:{line} armature not set (MuJoCo default 0)"
+                side.where[(joint.name, "armature")] = f"{file_label}:{line} armature not set (MuJoCo default 0)"
                 side.defaults[(joint.name, "armature")] = "not set, MuJoCo default"
             if sources:
                 value = min(v for v, _ in sources)
                 side.entries.append(Entry("effort", joint.name, False, value, "effort", line))
                 how = "; ".join(f"{text} = {v:.6g}" for v, text in sources)
-                side.where[(joint.name, "effort")] = f"{shown}:{line} " + (how if len(sources) == 1 else f"smallest of {how}")
+                side.where[(joint.name, "effort")] = f"{file_label}:{line} " + (how if len(sources) == 1 else f"smallest of {how}")
+            _mjcf_gains(side, joint, actuators, f"{file_label}:{line}", line,
+                        finder.actuator(joint.name) if actuators else None)
     return side
+
+
+def _mjcf_gains(side: Side, joint, actuators: list, where: str, line: int, act_where: str | None = None) -> None:
+    """The drive's PD gains as MuJoCo applies them: one position-type actuator (kp read) gives stiffness
+    kp x gear^2 and damping = joint damping + kv x gear^2. A <motor> (force = gain x control) or no
+    actuator leaves the gains to controller code outside the MJCF: not stated, with the reason."""
+    act = actuators[0] if len(actuators) == 1 else None
+    if act is None or not act.read or act.kp is None:
+        why = ("no actuator drives it" if not actuators else f"{len(actuators)} actuators drive it" if len(actuators) > 1
+               else f"its <{act.tag}> actuator has no position gain" if act.read else f"its <{act.tag}> actuator's defaults were not read")
+        for quantity in GAINS:
+            side.defaults[(joint.name, quantity)] = f"{why}: PD gains, if any, are in controller code, not the MJCF"
+        return
+    gear2 = act.gear * act.gear
+    side.entries.append(Entry("stiffness", joint.name, False, abs(act.kp) * gear2, "stiffness", line))
+    side.where[(joint.name, "stiffness")] = f"{act_where or where} <{act.tag}> kp {act.kp:g}" + (f" x gear^2 {gear2:g}" if gear2 != 1.0 else "")
+    if not act.kv_read:
+        side.defaults[(joint.name, "damping")] = f"<{act.tag}> kv comes from dampratio (needs the mass matrix): not read"
+        return
+    kv = (act.kv or 0.0) * gear2
+    side.entries.append(Entry("damping", joint.name, False, joint.damping + kv, "damping", line))
+    side.where[(joint.name, "damping")] = (f"{where} joint damping {joint.damping:g} + <{act.tag}> kv {kv:g}"
+                                           + (f" ({act_where})" if act_where else ""))
 
 
 # ------------------------------------------------------------------------------------------------
@@ -899,6 +992,46 @@ def read_yaml(path: Path, shown: str) -> Side:
     return [side]
 
 
+def read_timing(path: Path, shown: str) -> dict:
+    """A Python training config's physics step and decimation, when the file sets them as numbers:
+    ``decimation = 4`` / ``self.decimation = 4``, ``self.sim.dt = 0.005`` / ``sim.dt = ...``, or
+    ``SimulationCfg(dt=0.005)``. {"dt": (value, where), "decimation": (value, where)}; a key is absent
+    when the file does not set it (Isaac Lab then takes it from the env base class)."""
+    found: dict = {}
+    if path.suffix.lower() != ".py":
+        return found
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+    except SyntaxError:
+        return found
+
+    def number(node) -> float | None:
+        try:
+            value = ast.literal_eval(node)
+        except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+            return None
+        return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 else None
+
+    for node in ast.walk(tree):
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, ast.AnnAssign) and node.value else []
+        for target in targets:
+            name = target.attr if isinstance(target, ast.Attribute) else target.id if isinstance(target, ast.Name) else ""
+            owner = target.value.attr if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Attribute) else (
+                target.value.id if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) else "")
+            value = number(node.value)
+            if value is None:
+                continue
+            if name == "decimation":
+                found["decimation"] = (value, f"{shown}:{node.lineno}")
+            elif name == "dt" and owner == "sim":
+                found["dt"] = (value, f"{shown}:{node.lineno}")
+        if isinstance(node, ast.Call) and _call_name(node).endswith("SimulationCfg"):
+            for kw in node.keywords:
+                if kw.arg == "dt" and number(kw.value) is not None:
+                    found["dt"] = (number(kw.value), f"{shown}:{kw.value.lineno}")
+    return found
+
+
 def read_config(path: Path, shown: str, reader: pyread.Reader | None = None) -> list[Side]:
     """One side per config in the file (a Python file with several robot configs gives several)."""
     suffix = path.suffix.lower()
@@ -957,9 +1090,10 @@ def read_recorded(path: Path, shown: str) -> Side:
 # ------------------------------------------------------------------------------------------------
 # The comparison
 
-ROWS = ("effort", "velocity", "peak", "armature")  # "peak": a curve's peak torque, compared with the robot file's effort
-MODEL_QUANTITY = {"effort": "effort", "velocity": "velocity", "peak": "effort", "armature": "armature"}
-OPTIONAL = ("peak", "armature")  # rows shown only when a config states them
+ROWS = ("effort", "velocity", "peak", "armature", "stiffness", "damping")  # "peak": a curve's peak torque, vs the robot file's effort
+MODEL_QUANTITY = {"effort": "effort", "velocity": "velocity", "peak": "effort", "armature": "armature",
+                  "stiffness": "stiffness", "damping": "damping"}
+OPTIONAL = ("peak", "armature", "stiffness", "damping")  # rows shown only when a config states them
 
 
 def _model_value(side: Side, joint: str, quantity: str) -> float | None:
@@ -1019,7 +1153,7 @@ def _fill_from_robot_config(model: Side, side: Side) -> list[tuple[str, str]]:
     default armature 0). One value per joint and quantity, or nothing. The keys filled come back."""
     done = []
     for joint in model.joints:
-        for quantity in ("effort", "velocity", "armature"):
+        for quantity in ("effort", "velocity", "armature", "stiffness", "damping"):
             if _model_value(model, joint, quantity) is not None and (joint, quantity) not in model.defaults:
                 continue
             hits = [e for e in side.entries if e.quantity == quantity and not e.info and not e.role and _matches(e, joint)]
@@ -1036,7 +1170,8 @@ def _fill_from_robot_config(model: Side, side: Side) -> list[tuple[str, str]]:
 
 
 def check(model_path: Path, config_paths: list[Path], *, names: list[str] | None = None, root: Path | None = None,
-          recorded: list[Path] | None = None) -> dict:
+          recorded: list[Path] | None = None, sim_dt: float | None = None, decimation: float | None = None,
+          mujoco_decimation: float | None = None) -> dict:
     """The per-joint table. ``names``: how to show each file (model first); default: the file names.
     ``root``: the repository a Python config's imports are followed in (None: not followed).
     ``recorded``: JSON files of limits recorded in the user's own simulator."""
@@ -1046,7 +1181,10 @@ def check(model_path: Path, config_paths: list[Path], *, names: list[str] | None
     for path, label in [*zip(paths, shown), *((p, p.name) for p in recorded)]:
         if not path.is_file():
             raise UsageError(f"{label} is not a file")
-    model = read_model(paths[0], shown[0])
+    allowed = None
+    if root is not None and paths[0].resolve().is_relative_to(Path(root).resolve()):
+        allowed = Path(root)  # included files may sit anywhere in the repository, never outside it
+    model = read_model(paths[0], shown[0], allowed)
     reader = pyread.Reader(root)
     sides = []
     skipped: list[str] = []
@@ -1127,7 +1265,8 @@ def check(model_path: Path, config_paths: list[Path], *, names: list[str] | None
                         result["counts"]["compared"] += 1
                         result["counts"]["differ"] += int(cell["differs"])
                 elif (stated is not None and quantity in QUANTITIES
-                      and (quantity != "armature" or any(e.quantity == "armature" for e in side.entries))
+                      and (quantity not in OPTIONAL or (any(e.quantity == quantity for e in side.entries)
+                                                        and (not model.driven or joint in model.driven)))
                       and not any(_matches_any(item.get("patterns") or [], joint) for item in side.not_read)):
                     column["model_only"][quantity].append(joint)
                 rows[(joint, quantity)]["values"].append(cell)
@@ -1138,8 +1277,39 @@ def check(model_path: Path, config_paths: list[Path], *, names: list[str] | None
     if filled:
         base = next(side for side in sides if id(side) == next(iter(filled.values())))
         result["robot_config"] = {"file": base.file, "count": len(filled)}
+    result["timing"] = _timing(model, [(p, n) for p, n in zip(paths[1:], shown[1:])], sim_dt, decimation, mujoco_decimation)
+    if result["timing"].get("differs"):
+        result["counts"]["differ"] += 1
     result["exit_code"] = 1 if result["counts"]["differ"] else 0
     return result
+
+
+def _timing(model: Side, configs: list[tuple[Path, str]], sim_dt, decimation, mujoco_decimation) -> dict:
+    """The physics step and policy period on each side, when known. Only a different policy period
+    counts as a difference; a different physics step alone is shown with a question."""
+    if model.kind != "mjcf" or not model.timing:
+        return {}
+    out = {"model_timestep": model.timing["timestep"], "model_where": model.timing["where"],
+           "integrator": model.timing.get("integrator", "Euler"), "eulerdamp": model.timing.get("eulerdamp", True)}
+    read: dict = {}
+    for path, label in configs:
+        for key, item in read_timing(path, label).items():
+            read.setdefault(key, item)
+    for key, flag in (("dt", sim_dt), ("decimation", decimation)):
+        if flag is not None:
+            read[key] = (float(flag), f"--{'sim-dt' if key == 'dt' else 'decimation'}")
+    if "dt" in read:
+        out["train_dt"], out["train_dt_where"] = read["dt"]
+    if "decimation" in read:
+        out["decimation"], out["decimation_where"] = read["decimation"]
+    if "train_dt" in out and "decimation" in out:
+        out["train_period"] = out["train_dt"] * out["decimation"]
+    if mujoco_decimation is not None:
+        out["mujoco_decimation"] = float(mujoco_decimation)
+        out["mujoco_period"] = out["model_timestep"] * float(mujoco_decimation)
+        if "train_period" in out:
+            out["differs"] = abs(out["mujoco_period"] / out["train_period"] - 1.0) > TOLERANCE
+    return out
 
 
 def tag(result: dict, walk, model_path: Path, config_paths: list[Path]) -> dict:
@@ -1176,6 +1346,96 @@ def differences(result: dict) -> list[dict]:
     ]
 
 
+RISK = {  # (quantity, config above the model?) -> what it can do when the policy meets the model's value
+    ("damping", True): "a policy trained with more damping than it meets can overshoot or oscillate, in the other simulator "
+                       "or on drives that damp less",
+    ("damping", False): "a policy trained with less damping than it meets can lag its targets and feel sluggish",
+    ("stiffness", True): "a policy trained on stiffer drives than it meets can sag under load and track its targets loosely",
+    ("stiffness", False): "a policy trained on softer drives than it meets can overshoot and ring around its targets",
+}
+
+
+def _ratio_text(lo: float, hi: float) -> str:
+    return f"{lo:.3g}x" if abs(hi / lo - 1.0) <= TOLERANCE else f"{lo:.3g}x to {hi:.3g}x"
+
+
+def questions(result: dict) -> list[str]:
+    """One plain question per file and gain that differs, with the ratio range and what it can do; then
+    the timing. Worded as questions: a different value may be deliberate (PD gains tuned per simulator)."""
+    out = []
+    by: dict[tuple[str, str, bool], list[dict]] = {}
+    for d in differences(result):
+        if d["quantity"] in GAINS and (d["ratio"] or d["model"] == 0.0):
+            by.setdefault((d["file"], d["quantity"], not d["ratio"] or d["ratio"] > 1.0), []).append(d)
+    for (file, quantity, above), diffs in by.items():
+        ratios = [d["ratio"] if above else 1.0 / d["ratio"] for d in diffs if d["ratio"]]
+        joints = ", ".join(d["joint"] for d in diffs[:4]) + (f" and {len(diffs) - 4} more" if len(diffs) > 4 else "")
+        more_less = "more" if above else "less"
+        if ratios:
+            amount = f"{_ratio_text(min(ratios), max(ratios))} {more_less} {quantity} than {result['model']}"
+        else:
+            amount = f"{quantity} where {result['model']} has none"
+        zero = len(diffs) - len(ratios)
+        text = (f"{quantity.capitalize()}: {file} has {amount} on {len(diffs)} joint(s) ({joints})"
+                + (f"; {result['model']} has 0 on {zero} of them" if zero and ratios else "")
+                + f". Sim-to-real risk: {RISK[(quantity, above)]}. Is the difference deliberate?")
+        if quantity == "damping" and result["model"].lower().endswith((".xml", ".mjcf")):
+            integrator = (result.get("timing") or {}).get("integrator", "Euler")
+            eulerdamp = (result.get("timing") or {}).get("eulerdamp", True)
+            if integrator == "Euler" and eulerdamp:
+                text += (" If not, give the MJCF the trained value as the joint's damping: this model uses the Euler integrator, "
+                         "which integrates joint damping implicitly but an actuator's kv explicitly, so a kv this large can stop "
+                         "the drive tracking at this timestep (or switch to integrator=\"implicitfast\" and use kv).")
+            elif integrator in ("implicit", "implicitfast"):
+                text += (f" If not, give the MJCF the trained value: with integrator=\"{integrator}\", MuJoCo integrates kv "
+                         "implicitly, so set the position actuator's kv to the trained damping minus the joint damping.")
+            else:
+                text += (f" If not, give the MJCF the trained value; with integrator=\"{integrator}\" (explicit), a large damping "
+                         "can be unstable at this timestep, so check the result in simulation.")
+        out.append(text)
+    for column in result["columns"]:
+        pairs = []
+        for row in result["joints"]:
+            if row["quantity"] != "damping":
+                continue
+            for cell in row["values"]:
+                if cell["file"] != column["file"] or cell["config"] is None:
+                    continue
+                k = next((c["config"] for r in result["joints"] if r["joint"] == row["joint"] and r["quantity"] == "stiffness"
+                          for c in r["values"] if c["file"] == column["file"]), None)
+                if k:
+                    pairs.append((cell["config"], 2.0 * math.sqrt(k)))
+        if len(pairs) > 1 and all(abs(d / c - 1.0) <= 0.01 for d, c in pairs):
+            out.append(f"Note ({column['file']}): damping is 2 x sqrt(stiffness) on all {len(pairs)} joints, the critical-damping "
+                       "rule for a unit mass, so the trained value looks chosen rather than copied.")
+    t = result.get("timing") or {}
+    if t:
+        step = f"Physics step: {result['model']} {t['model_timestep']:g} s ({t['model_where']}), integrator {t['integrator']}"
+        if "train_dt" in t:
+            step += f", training {t['train_dt']:g} s ({t['train_dt_where']})"
+            if abs(t["train_dt"] / t["model_timestep"] - 1.0) > TOLERANCE:
+                step += f": {max(t['train_dt'], t['model_timestep']) / min(t['train_dt'], t['model_timestep']):.3g}x apart"
+        out.append(step + ".")
+        if "train_period" in t:
+            period = (f"Policy period in training: {t['train_dt']:g} s x decimation {t['decimation']:g} "
+                      f"({t['decimation_where']}) = {t['train_period']:g} s")
+            if "mujoco_period" in t:
+                period += (f"; in MuJoCo: {t['model_timestep']:g} s x {t['mujoco_decimation']:g} = {t['mujoco_period']:g} s"
+                           + (". They differ: each action is held for a different time than in training. Is that deliberate?"
+                              if t.get("differs") else ", the same."))
+            else:
+                period += (f". Does the MuJoCo runner step the policy every {t['train_period']:g} s "
+                           f"(decimation {t['train_period'] / t['model_timestep']:g} at {t['model_timestep']:g} s)? "
+                           "Pass --mujoco-decimation to compare.")
+            out.append(period + ("" if period.endswith(("?", ".")) else "."))
+        elif "train_dt" not in t or "decimation" not in t:
+            missing = " and ".join(k for k, key in (("sim dt", "train_dt"), ("decimation", "decimation")) if key not in t)
+            out.append(f"Training {missing} not set in the config files given: Isaac Lab and mjlab then take them from the env base class "
+                       "the task inherits, which changes between versions. Pass --sim-dt and --decimation to compare the "
+                       "physics step and the policy period.")
+    return out
+
+
 def _num(value: float | None) -> str:
     return "not stated" if value is None else f"{value:.6g}"
 
@@ -1188,7 +1448,10 @@ def _what(quantity: str, role: str | None) -> str:
 
 
 def _subject(result: dict) -> str:
-    return "Limits and armature" if any(r["quantity"] == "armature" for r in result["joints"]) else "Limits"
+    stated = {r["quantity"] for r in result["joints"]}
+    if stated & set(GAINS):
+        return "Limits, armature and gains" if "armature" in stated else "Limits and gains"
+    return "Limits and armature" if "armature" in stated else "Limits"
 
 
 def summary(result: dict) -> str:
@@ -1266,8 +1529,12 @@ def lines(result: dict) -> list[str]:
         cls = f", class at {curve['class_where']}" if curve.get("class_where") else ""
         out.append(f"Curve ({curve['file']}): {curve['class']} at {curve['where']}{cls}, joints {', '.join(curve['joints']) or '?'}: {numbers}")
         out.append(f"  read as {curve['formula']}")
+    out += questions(result)
     for (label, quantity), count in unstated.items():
-        if quantity == "armature":
+        if quantity in GAINS:
+            out.append(f"{label}: {count} {quantity} values not compared ({result['model']} has no position gain for those joints: "
+                       "PD gains, if any, are in controller code, not the model file)")
+        elif quantity == "armature":
             out.append(f"{label}: {count} armature values not compared ({result['model']} is a URDF: URDF has no armature element, "
                        "so the simulator takes armature from the config)")
         else:
@@ -1297,7 +1564,7 @@ def lines(result: dict) -> list[str]:
 # The row in a model report (--limits-config)
 
 ROW_RULE = {
-    "rule": "per-joint effort and velocity limits (and armature, where a config states it) in the robot file and each --limits-config agree within 0.5%",
+    "rule": "per-joint effort and velocity limits (and armature and drive stiffness and damping, where a config states them) in the robot file and each --limits-config agree within 0.5%",
     "source": "robocad-check limits (it says where they differ, not which is right)",
 }
 
