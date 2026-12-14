@@ -367,6 +367,39 @@ def check_inertia_triangle(model: tier1.RobotModel):
                          f"triangle inequality violated: {', '.join(bad)}" if bad else "Every stated tensor obeys the triangle inequality.")
 
 
+# Mimic joints in ``effort_velocity`` (0.1.16, 14 Dec 2026). The frozen row holds every revolute,
+# prismatic and continuous joint to effort and velocity, a ``<mimic>`` follower too. A mimic joint follows
+# another joint and has no drive of its own, so an unstated effort or velocity on it is not a defect (HEBI
+# hebi_description gripper kits: the two ``center_hub_*_inner_linkage`` joints). The follower is listed
+# under ``mimic_skipped``; a mimic joint that states both is not listed. On 315 public files the warn
+# cleared on 3 kits (all HEBI) and changed nowhere else. ``RoboCAD-web/src/checks/v2.ts``
+# (``exemptMimicEffort``) mirrors it.
+MIMIC_EFFORT_NOTE = "mimic joint(s) follow another joint and have no drive of their own, so they are not held to effort and velocity"
+
+
+def exempt_mimic_effort(row: dict, mimic: set[str] | frozenset[str]) -> dict:
+    """``effort_velocity`` with the ``<mimic>`` joints (``mimic``, by name) taken out of the flagged list.
+    A row that changes keeps the frozen verdict in ``tier1_status``. Other rows come back as they were."""
+    flagged = (row.get("measured") or {}).get("joints") or []
+    if row.get("id") != "effort_velocity" or row.get("status") != "warn" or not flagged:
+        return row
+    skipped = [name for name in flagged if name in mimic]
+    if not skipped:
+        return row
+    left = [name for name in flagged if name not in mimic]
+    measured = {**row["measured"], "joints": left, "mimic_skipped": skipped, "tier1_status": row["status"]}
+    note = f"{len(skipped)} {MIMIC_EFFORT_NOTE}: {', '.join(skipped)}."
+    if left:
+        return {**row, "measured": measured, "explanation": f"{row['explanation']}; {note}"}
+    return {**row, "status": "pass", "measured": measured, "explanation": f"Every actuated joint that is not a mimic follower states effort and velocity; {note}"}
+
+
+def urdf_mimic(path: str | Path) -> frozenset[str]:
+    """The names of the URDF joints with a ``<mimic>`` child (empty for a file that does not read)."""
+    frames = gaps.urdf_frames(path)
+    return frozenset(item["name"] for item in (frames or {}).get("joints", []) if item.get("mimic"))
+
+
 def correct_rows(rows: list[dict], path: str | Path) -> list[dict]:
     """Apply the v2 corrections to frozen Tier-1 rows: on MJCF the tree, mass and inertia readings
     (see the module note); on both formats the welded marker frames in the inertia rows."""
@@ -376,6 +409,9 @@ def correct_rows(rows: list[dict], path: str | Path) -> list[dict]:
             return rows
         frames = welded_frames(model, urdf_welded(model))
         rows = [word_mass_nonpositive(row, model) for row in rows]
+        if any(row["id"] == "effort_velocity" and row["status"] == "warn" for row in rows):
+            mimic = urdf_mimic(path)
+            rows = [exempt_mimic_effort(row, mimic) for row in rows]
         if not frames:
             rows = [correct_inertia_row(row, model) if row["id"] == "inertia_triangle" else row for row in rows]
         else:
