@@ -332,10 +332,19 @@ def limits_main(argv: list[str]) -> int:
     parser.add_argument("--mujoco-decimation", type=float, default=None, metavar="N",
                         help="physics steps per policy step in your MuJoCo runner (an MJCF model's timestep times this is its policy period)")
     parser.add_argument("--json", dest="json_out", default=None, metavar="PATH", help="write the result as JSON here")
+    parser.add_argument("--markdown", dest="markdown_out", default=None, metavar="PATH",
+                        help="write the config_limits row (with its cost) as a Markdown section here (the Action adds it to the PR comment)")
     parser.add_argument("-q", "--quiet", action="store_true")
     args = parser.parse_args(argv)
     if not args.configs and not args.recorded:
         print("robocad-check limits: give at least one CONFIG or --recorded FILE", file=sys.stderr)
+        return 2
+    shown_model, shown_configs = args.model, list(args.configs)  # pkg: names stay as written in reports
+    try:
+        args.model = str(_package_path(args.model))
+        args.configs = [str(_package_path(c)) for c in args.configs]
+    except FileNotFoundError as exc:
+        print(f"robocad-check limits: {exc}", file=sys.stderr)
         return 2
     try:
         result = limits.check(Path(args.model), [Path(c) for c in args.configs], root=Path(args.root),
@@ -350,11 +359,38 @@ def limits_main(argv: list[str]) -> int:
     except Exception as exc:  # noqa: BLE001 - an unreadable file is reported, not raised
         print(f"robocad-check limits: cannot read the files: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
+    from robocad_check import cost
+
+    row = cost.attach([limits.row(result)], "limits")[0]
+    result["row"] = row
     if args.json_out:
         _write(args.json_out, json.dumps(result, indent=2) + "\n")
+    if args.markdown_out:
+        _write(args.markdown_out, report.training_markdown(row, shown_model, shown_configs, result["exit_code"]))
     if not args.quiet:
         print("\n".join(limits.lines(result)))
+        if row.get("cost"):
+            print(f"cost: {row['cost']}")
     return result["exit_code"]
+
+
+def _package_path(text: str) -> Path:
+    """``pkg:NAME/rel/path``: a file inside an installed Python package (the robot file a training repo takes
+    from a library, such as an asset zoo). The package is found, never imported. Any other text is a path."""
+    if not text.startswith("pkg:"):
+        return Path(text)
+    import importlib.machinery
+    import sys as _sys
+
+    name, _, rest = text[4:].partition("/")
+    for entry in _sys.path:
+        spec = importlib.machinery.PathFinder.find_spec(name, [entry or "."])
+        if spec is not None and spec.submodule_search_locations:
+            path = Path(list(spec.submodule_search_locations)[0]) / rest
+            if path.is_file():
+                return path
+            raise FileNotFoundError(f"{text}: no file {rest} in the installed package {name} ({path.parent})")
+    raise FileNotFoundError(f"{text}: no installed package named {name} (install it, or give the file's path)")
 
 
 

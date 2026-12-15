@@ -67,9 +67,21 @@ jobs:
           changed-only: "false"
           baseline: .robocad-baseline.json
           upload-sarif: "false"
+      - name: A training setup that differs from its robot file is reported
+        id: training
+        uses: ./
+        with:
+          working-directory: test-robot
+          changed-only: "false"
+          fail-on: never
+          upload-sarif: "false"
+          training: urdf/arm.urdf train/arm_cfg.py
+          training-fail-on: never
       - name: Check the outputs
         shell: bash
         env:
+          TRAIN_CODE: ${{ steps.training.outputs.training-exit-code }}
+          TRAIN_MD: ${{ steps.training.outputs.markdown }}
           PLAIN_CODE: ${{ steps.plain.outputs.exit-code }}
           PLAIN_FAILS: ${{ steps.plain.outputs.fails }}
           BASE_CODE: ${{ steps.baselined.outputs.exit-code }}
@@ -82,4 +94,6 @@ jobs:
           test "$BASE_CODE" = 0
           python -c "import sys, xml.etree.ElementTree as E; r=E.parse(sys.argv[1]).getroot(); assert r.tag=='testsuites', r.tag" "$JUNIT"
           python -c "import json, sys; d=json.load(open(sys.argv[1])); u={r['locations'][0]['physicalLocation']['artifactLocation']['uri'] for r in d['runs'][0]['results']}; assert 'test-robot/urdf/caster.urdf' in u, u" "$SARIF"
+          test "$TRAIN_CODE" = 1
+          grep -q "Training setup" "$TRAIN_MD" && grep -q "Could cost:" "$TRAIN_MD"
           echo "action passed"

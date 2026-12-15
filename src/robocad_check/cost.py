@@ -9,6 +9,10 @@ Rules for every sentence here:
   own error text in quotes (``tests/test_robocad_check_cost.py`` loads each case and checks the text).
 * Info and pass rows get no cost. A fail or warn row this module does not know gets ``None``; the
   caller shows nothing rather than a made-up cost.
+* Every known row also names what it could cost, one of three outcomes (``impact``, founder 15 Dec
+  2026): a wasted training run (the run stops, explodes or learns on a broken robot), a bad hardware
+  session (the policy asks the real robot for poses, torque or speed it does not have), or a result that
+  won't carry over (the run trains, on dynamics another simulator or the real robot does not share).
 """
 from __future__ import annotations
 
@@ -284,6 +288,69 @@ def _xml_strict(m: dict, fmt: str) -> str:
     return "A strict XML parser stops on this file, so a tool built on one cannot read it at all."
 
 
+def _urdf_vs_mjcf(m: dict, fmt: str) -> str | None:
+    diffs = m.get("differences", [])
+    if not diffs:
+        return None
+    links = sorted({str(d.get("link")) for d in diffs})
+    return (f"{_plural(len(diffs), 'value')} differ between the URDF and the MJCF ({_plural(len(links), 'link')}), "
+            "so a result from one simulator is not a result for the same robot in the other.")
+
+
+def _references_missing(m: dict, fmt: str) -> str | None:
+    missing = m.get("unresolved", [])
+    if not missing:
+        return None
+    return (f"{_plural(len(missing), 'reference')} do not resolve, so the stage loads with part of the robot "
+            "missing: its mass, shape and joints are not in the run.")
+
+
+def _joint_range_zero(m: dict, fmt: str) -> str | None:
+    hits = m.get("zero_range", [])
+    if not hits:
+        return None
+    return (f"{_plural(len(hits), 'joint')} with no room to move: the simulator holds them still, so a policy "
+            "cannot use them and learns to do without.")
+
+
+def _zero_action(m: dict, fmt: str) -> str | None:
+    joints = m.get("joints", [])
+    if not joints:
+        return None
+    return (f"At zero action {_plural(len(joints), 'joint')} get a different target from the wrapper than in "
+            "training, so the robot starts from a pose the policy never saw.")
+
+
+def _ratio(a, b) -> float | None:
+    if not isinstance(a, (int, float)) or not isinstance(b, (int, float)) or a <= 0 or b <= 0:
+        return None
+    return max(a, b) / min(a, b)
+
+
+def _config_limits(m: dict, fmt: str) -> str | None:
+    diffs = [d for d in m.get("differ", []) if isinstance(d, dict)]
+    if not diffs:
+        return None
+    rated = [(r, d) for d in diffs if (r := _ratio(d.get("model"), d.get("config"))) is not None]
+    head = f"The training config and the model differ on {_plural(len(diffs), 'value')}"
+    if not rated:
+        return head + ": what the policy learned on is not what the model gives it."
+    r, d = max(rated, key=lambda x: x[0])
+    what = str(d.get("quantity", "value"))
+    if what in ("effort", "velocity"):
+        tail = ("so the policy learns to use torque or speed one side does not have (torque = what the motor "
+                "can give, not what the controller asks)")
+    else:
+        tail = ("so the same command moves the joint differently on each side (acceleration = torque / "
+                "inertia; the drive's gains set how hard it pulls)")
+    return f"{head}; the largest is {d.get('joint')} {what} {_n(d['model'])} vs {_n(d['config'])} ({_n(r)}x), {tail}."
+
+
+def _tree_any(m: dict, fmt: str) -> str | None:
+    return _tree(m, fmt) or ("The file does not load as one connected robot here, so a run on it starts "
+                             "from the wrong body tree.")
+
+
 COSTS: dict[str, Callable[[dict, str], str | None]] = {
     "parse": _parse,
     "mesh_missing": _mesh_missing,
@@ -298,7 +365,7 @@ COSTS: dict[str, Callable[[dict, str], str | None]] = {
     "axis_invalid": _axis_invalid,
     "limits": _limits,
     "effort_velocity": _effort_velocity,
-    "tree": _tree,
+    "tree": _tree_any,
     "inertia_too_large": _inertia_too_large,
     "inertia_repeated": _inertia_repeated,
     "inertial_missing": _inertial_missing,
@@ -310,11 +377,42 @@ COSTS: dict[str, Callable[[dict, str], str | None]] = {
     "collision_duplicate": _collision_duplicate,
     "xml_strict": _xml_strict,
     "contact_at_rest": _contact_at_rest,
+    "urdf_vs_mjcf": _urdf_vs_mjcf,
+    "references_missing": _references_missing,
+    "joint_range_zero": _joint_range_zero,
+    "zero_action": _zero_action,
+    "config_limits": _config_limits,
     "mesh_path_unsafe": lambda m, fmt: (
         f"{_plural(len(m.get('rejected', [])), 'path')} not read: a path outside the repository (absolute, a drive, "
         "a share, or climbing out) does not exist on another machine, so there the model loads without "
         "those meshes or not at all."),
 }
+
+
+WASTED = "a wasted training run"
+HARDWARE = "a bad hardware session"
+CARRY = "a result that won't carry over"
+IMPACT: dict[str, str] = {
+    **{rid: WASTED for rid in (
+        "parse", "mesh_missing", "mass_nonpositive", "mass_tiny", "inertia_pd", "inertia_triangle", "axis_invalid",
+        "tree", "xml_strict", "mesh_path_unsafe", "inertial_missing", "collision_duplicate", "contact_at_rest",
+        "references_missing", "joint_range_zero", "limits_zero_range", "name_chars")},
+    **{rid: HARDWARE for rid in ("limits", "effort_velocity", "rest_outside_limits", "zero_action")},
+    **{rid: CARRY for rid in (
+        "inertia_units", "inertia_zeroish", "inertia_too_large", "inertia_repeated", "inertia_placeholder",
+        "com_outside", "mesh_scale", "mass_ratio", "urdf_vs_mjcf")},
+}
+
+
+def impact(row: dict[str, Any]) -> str | None:
+    """What a fail or warn finding could cost: one of WASTED, HARDWARE, CARRY (None for unknown rows). A
+    training-config gap is HARDWARE when an effort or velocity differs, CARRY when only gains or armature do."""
+    rid = str(row.get("id"))
+    if rid == "config_limits":
+        measured = row.get("measured") if isinstance(row.get("measured"), dict) else {}
+        kinds = {str(d.get("quantity")) for d in measured.get("differ", []) if isinstance(d, dict)}
+        return HARDWARE if kinds & {"effort", "velocity", "peak"} or not kinds else CARRY
+    return IMPACT.get(rid)
 
 
 def cost(row: dict[str, Any], fmt: str) -> str | None:
@@ -325,16 +423,22 @@ def cost(row: dict[str, Any], fmt: str) -> str | None:
     if fn is None:
         return None
     measured = row.get("measured")
+    if measured is not None and not isinstance(measured, dict):
+        return None  # malformed: say nothing rather than guess
     try:
-        return fn(measured if isinstance(measured, dict) else {}, fmt)
+        return fn(measured or {}, fmt)
     except (TypeError, ValueError, ZeroDivisionError, KeyError):  # a malformed measured never breaks a report
         return None
 
 
 def attach(rows: list[dict], fmt: str) -> list[dict]:
-    """Add ``cost`` to every fail/warn row that has one (in place; returns the list)."""
+    """Add ``cost`` (the sentence, then "Could cost: <outcome>.") and ``impact`` to every fail/warn row
+    that has one (in place; returns the list)."""
     for row in rows:
         sentence = cost(row, fmt)
         if sentence:
-            row["cost"] = sentence
+            outcome = impact(row)
+            row["cost"] = sentence + (f" Could cost: {outcome}." if outcome else "")
+            if outcome:
+                row["impact"] = outcome
     return rows

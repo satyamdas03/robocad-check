@@ -28,11 +28,9 @@ TEMPLATE = """\
 name: Robot model check
 
 on:
-  pull_request:
-    paths: {paths}
+  pull_request:{paths}
   push:
-    branches: [main, master]
-    paths: {paths}
+    branches: [main, master]{paths}
 
 permissions:
   contents: read
@@ -51,7 +49,7 @@ jobs:
           fail-on: {fail_on}   # lowest row status that fails the check: fail, warn or never
           comment: "true"
           usd: "{usd}"
-{baseline}"""
+{baseline}{training}"""
 
 
 def github_slug(remote: str) -> str | None:
@@ -74,9 +72,25 @@ def badge(slug: str | None) -> str:
     return f"[![Checked with RoboCAD]({BADGE_IMG})]({SITE}/#/repo?repo={repo})"
 
 
-def workflow_text(fail_on: str = "fail", usd: bool = True, baseline: bool = False) -> str:
+def workflow_text(fail_on: str = "fail", usd: bool = True, baseline: bool = False,
+                  training: list[str] | None = None, packages: list[str] | None = None) -> str:
+    """The workflow. With training lines it also checks each training setup against its robot file, and runs
+    on every change (no paths filter), since a pull request may touch only a training config."""
     extra = f"          baseline: {BASELINE}   # findings recorded here are reported but do not fail\n" if baseline else ""
-    return TEMPLATE.format(paths=PATHS, fail_on=fail_on, usd="true" if usd else "false", baseline=extra)
+    train = ""
+    if training:
+        train = ("          # robot file vs training config: motor limits, plus gains, armature and timing where both state them\n"
+                 "          training: |\n" + "".join(f"            {line}\n" for line in training))
+        if packages:
+            train += "          training-packages: |\n" + "".join(f"            {pkg}\n" for pkg in packages)
+        train += "          training-fail-on: warn   # a training setup that differs from its robot file fails the check\n"
+    paths = "" if training else f"\n    paths: {PATHS}"
+    text = TEMPLATE
+    if training:
+        text = text.replace("# and their meshes, and posts one summary comment on the pull request. Docs:",
+                            "# and their meshes, and each training setup below against its robot file on every change, and\n"
+                            "# posts one summary comment on the pull request. Docs:", 1)
+    return text.format(paths=paths, fail_on=fail_on, usd="true" if usd else "false", baseline=extra, training=train)
 
 
 def main(argv: list[str], run_check) -> int:
@@ -91,6 +105,11 @@ def main(argv: list[str], run_check) -> int:
                         help=f"record today's findings in {BASELINE} so only new findings fail")
     parser.add_argument("--no-usd", action="store_true", help="do not check USD files (skips installing usd-core in CI)")
     parser.add_argument("--force", action="store_true", help="overwrite an existing workflow or baseline file")
+    parser.add_argument("--training", action="append", default=[], metavar='"MODEL CONFIG..."',
+                        help="also check a training setup against its robot file on every change (as robocad-check limits "
+                             "MODEL CONFIG...; pkg:NAME/path for a file in an installed package); repeatable")
+    parser.add_argument("--training-package", action="append", default=[], metavar="NAME",
+                        help="a package a --training line reads with pkg: (installed in CI with --no-deps); repeatable")
     args = parser.parse_args(argv)
 
     root = Path(args.root)
@@ -109,11 +128,14 @@ def main(argv: list[str], run_check) -> int:
                   file=__import__("sys").stderr)
             return 2
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(workflow_text(args.fail_on, not args.no_usd, args.baseline), encoding="utf-8", newline="\n")
+    target.write_text(workflow_text(args.fail_on, not args.no_usd, args.baseline,
+                                           [t.strip() for t in args.training if t.strip()], args.training_package), encoding="utf-8", newline="\n")
 
     slug = github_slug(_origin(root) or "")
     lines = [f"Wrote {WORKFLOW.as_posix()}" + (f" and {BASELINE}" if args.baseline else "") + ".",
-             "Commit and push it; the next pull request that touches a robot model gets a check and one comment.",
+             ("Commit and push it; every push and pull request now gets a check (robot files and training setup) and one comment."
+              if args.training else
+              "Commit and push it; the next pull request that touches a robot model gets a check and one comment."),
              "",
              "Badge for your README (links to the live report for this repository):",
              "",

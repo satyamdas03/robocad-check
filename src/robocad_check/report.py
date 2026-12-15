@@ -261,3 +261,18 @@ def to_junit(files, *, fail_on: str) -> str:
 
 def dumps(data: dict) -> str:
     return json.dumps(data, indent=2, default=str) + "\n"
+
+
+def training_markdown(row: dict, model: str, configs: list[str], exit_code: int) -> str:
+    """One Markdown section for a ``limits`` run (robot file vs training configs), for the PR comment."""
+    files = ", ".join(_code(str(c), 200) for c in configs)
+    verdict = {0: "Nothing differs.", 1: "The training setup differs from the robot file."}.get(exit_code, "Not compared.")
+    lines = ["", f"### Training setup: {_code(str(model), 200)} vs {files}", "", f"**{verdict}**"]
+    if row.get("status") in ICON:
+        found = _text(row.get("explanation", ""))
+        if row.get("cost"):
+            found += "<br>**Cost:** " + _text(row["cost"])
+        lines += ["", "| Status | Check | What it found |", "|---|---|---|", f"| {ICON[row['status']]} | {_code(row['id'])} | {found} |"]
+    else:
+        lines += ["", _text(row.get("explanation", ""))]
+    return "\n".join(lines) + "\n"

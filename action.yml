@@ -62,6 +62,18 @@ inputs:
     description: "Install this instead: a wheel path, a URL or a folder (for testing a build). Overrides version and the Action's own checkout."
     required: false
     default: ""
+  training:
+    description: "Training setups to check against their robot file, one per line: MODEL CONFIG [CONFIG...] [limits flags], as for robocad-check limits (effort, velocity, armature, drive gains, physics step, policy period). A file inside an installed package is written pkg:NAME/path. Runs on every push and pull request, changed or not."
+    required: false
+    default: ""
+  training-packages:
+    description: "Python packages whose files a training line names with pkg: (an asset library such as an asset zoo), one per line. Installed as wheels with --no-deps: only their files are read, nothing in them is imported."
+    required: false
+    default: ""
+  training-fail-on:
+    description: "'warn' fails the job when a training setup differs from its robot file; 'never' only reports it."
+    required: false
+    default: "warn"
   token:
     description: Token for the pull request comment.
     required: false
@@ -77,6 +89,9 @@ outputs:
   sarif-path:
     description: Path of the SARIF 2.1.0 file (same file as the sarif output).
     value: ${{ steps.check.outputs.sarif }}
+  training-exit-code:
+    description: "0 when every training setup agrees with its robot file (or none is given), 1 when one differs, 2 when one could not be compared."
+    value: ${{ steps.training.outputs.training-exit-code }}
   exit-code:
     description: "0 clean, 1 findings at or above fail-on, 2 a file could not be checked."
     value: ${{ steps.check.outputs.exit-code }}
@@ -152,6 +167,7 @@ runs:
         RC_EVENT: ${{ github.event_name }}
         RC_PR_BASE: ${{ github.event.pull_request.base.sha }}
         RC_PUSH_BEFORE: ${{ github.event.before }}
+        RC_TRAINING: ${{ inputs.training }}
       run: |
         set -uo pipefail
         out="${RUNNER_TEMP:-/tmp}/robocad-check"
@@ -179,7 +195,14 @@ runs:
         fi
         read -r -a paths <<< "$(printf '%s' "$RC_PATHS" | tr '\n' ' ')"
         code=0
-        robocad-check "${args[@]}" -- "${paths[@]}" || code=$?
+        robocad-check "${args[@]}" -- "${paths[@]}" 2> "$out/stderr.txt" || code=$?
+        cat "$out/stderr.txt" >&2
+        if [ "$code" = 2 ] && [ ! -f "$out/report.json" ] && [ -n "$(printf '%s' "${RC_TRAINING:-}" | tr -d '[:space:]')" ] && grep -q "no model file matched" "$out/stderr.txt"; then
+          # A training repository that takes its robot file from a library has no model file of its own:
+          # nothing to check here, and the training setup is checked in the next step.
+          code=0
+          printf '%s\n## RoboCAD model check\n\n**No robot model files in this repository;** the training setup is checked below.\n' '<!-- robocad-check -->' > "$out/summary.md"
+        fi
         if [ -f "$out/summary.md" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then cat "$out/summary.md" >> "$GITHUB_STEP_SUMMARY"; fi
         counts=$(python -c "import json,sys; t=json.load(open(sys.argv[1]))['totals']; print(t['fail'], t['warn'])" "$out/report.json" 2>/dev/null || echo "0 0")
         {
@@ -196,6 +219,44 @@ runs:
           echo "markdown=$out/summary.md"
           echo "junit=$out/junit.xml"
         } >> "$GITHUB_OUTPUT"
+        exit 0
+
+    - name: Check training setup
+      id: training
+      shell: bash
+      env:
+        RC_TRAINING: ${{ inputs.training }}
+        RC_TRAINING_PACKAGES: ${{ inputs.training-packages }}
+        RC_WORKDIR: ${{ inputs.working-directory }}
+        RC_MARKDOWN: ${{ steps.check.outputs.markdown }}
+      run: |
+        set -uo pipefail
+        worst=0
+        if [ -n "$(printf '%s' "${RC_TRAINING:-}" | tr -d '[:space:]')" ]; then
+          out="${RUNNER_TEMP:-/tmp}/robocad-check"
+          mkdir -p "$out"
+          summary="${RC_MARKDOWN:-$out/summary.md}"
+          cd "${RC_WORKDIR:-.}" || { echo "::error::working-directory '${RC_WORKDIR}' does not exist"; exit 1; }
+          while IFS= read -r pkg; do
+            [ -z "$pkg" ] && continue
+            python -m pip install --disable-pip-version-check --quiet --no-deps --only-binary :all: "$pkg" || worst=2
+          done <<< "${RC_TRAINING_PACKAGES:-}"
+          i=0
+          while IFS= read -r line; do
+            [ -z "$(printf '%s' "$line" | tr -d '[:space:]')" ] && continue
+            i=$((i + 1))
+            read -r -a parts <<< "$line"
+            code=0
+            robocad-check limits "${parts[@]}" --json "$out/training_$i.json" --markdown "$out/training_$i.md" || code=$?
+            if [ ! -f "$out/training_$i.md" ]; then
+              printf '\n### Training setup: `%s`\n\n**Not compared:** robocad-check limits could not read these files (exit %s).\n' "$line" "$code" > "$out/training_$i.md"
+            fi
+            cat "$out/training_$i.md" >> "$summary"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then cat "$out/training_$i.md" >> "$GITHUB_STEP_SUMMARY"; fi
+            if [ "$code" -ge 2 ]; then worst=2; elif [ "$code" -eq 1 ] && [ "$worst" -eq 0 ]; then worst=1; fi
+          done <<< "${RC_TRAINING:-}"
+        fi
+        echo "training-exit-code=$worst" >> "$GITHUB_OUTPUT"
         exit 0
 
     - name: Comment on the pull request
@@ -232,9 +293,17 @@ runs:
       shell: bash
       env:
         RC_CODE: ${{ steps.check.outputs.exit-code }}
+        RC_TRAINING_CODE: ${{ steps.training.outputs.training-exit-code }}
+        RC_TRAINING_FAIL_ON: ${{ inputs.training-fail-on }}
       run: |
+        case "${RC_TRAINING_CODE:-0}" in
+          0) ;;
+          1) if [ "${RC_TRAINING_FAIL_ON:-warn}" = "warn" ]; then echo "::error::robocad-check: a training setup differs from its robot file. See the job summary."; training=1; else echo "robocad-check: a training setup differs from its robot file (reported, not blocking)."; fi ;;
+          *) echo "::error::robocad-check could not compare a training setup (exit ${RC_TRAINING_CODE}). See the job summary."; exit 2 ;;
+        esac
         case "$RC_CODE" in
-          0) echo "robocad-check: no blocking findings." ;;
+          0) echo "robocad-check: no blocking findings in the model files." ;;
           1) echo "::error::robocad-check found rows at or above fail-on. See the job summary."; exit 1 ;;
           *) echo "::error::robocad-check could not check every file (exit ${RC_CODE:-missing}). See the job summary."; exit 2 ;;
         esac
+        exit "${training:-0}"

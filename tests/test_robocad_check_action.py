@@ -56,7 +56,7 @@ def test_action_is_composite_with_pinned_majors():
     assert data["runs"]["using"] == "composite"
     uses = [s["uses"] for s in data["runs"]["steps"] if "uses" in s]
     assert uses == ["actions/setup-python@v7", "actions/github-script@v9", "github/codeql-action/upload-sarif@v4"]
-    assert set(data["outputs"]) == {"verdict", "violations", "sarif-path", "exit-code", "fails", "warns", "json", "sarif", "markdown", "junit"}
+    assert set(data["outputs"]) == {"verdict", "violations", "sarif-path", "exit-code", "fails", "warns", "json", "sarif", "markdown", "junit", "training-exit-code"}
     assert {"version", "working-directory", "baseline", "package"} <= set(data["inputs"])
     assert data["branding"]["icon"] and data["branding"]["color"]
 
@@ -391,3 +391,84 @@ def test_pre_commit_hook_file_declares_the_entry_and_files_pattern():
     assert hook["language"] == "python"
     assert hook["pass_filenames"] is True
     assert r"urdf" in hook["files"] and r"usd" in hook["files"]
+
+
+# 15 Dec 2026: the Action checks the training setup too (input training: one robocad-check limits run per line).
+TRAIN_URDF = ('<robot name="r"><link name="a"><inertial><mass value="1"/><inertia ixx="0.01" iyy="0.01" izz="0.01" ixy="0" ixz="0" iyz="0"/>'
+              '</inertial></link><link name="b"><inertial><mass value="1"/><inertia ixx="0.01" iyy="0.01" izz="0.01" ixy="0" ixz="0" iyz="0"/>'
+              '</inertial></link><joint name="knee" type="revolute"><parent link="a"/><child link="b"/><axis xyz="0 1 0"/>'
+              '<limit lower="-1" upper="1" effort="45" velocity="20"/></joint></robot>')
+
+
+def _training_workspace(workspace, config_text):
+    cwd = workspace["cwd"]
+    (cwd / "robot").mkdir()
+    (cwd / "robot" / "r.urdf").write_text(TRAIN_URDF, encoding="utf-8")
+    (cwd / "train").mkdir()
+    (cwd / "train" / "cfg.py").write_text(config_text, encoding="utf-8")
+    env = {**workspace["env"], "RC_TRAINING": "robot/r.urdf train/cfg.py\n", "RC_TRAINING_FAIL_ON": "warn"}
+    return env
+
+
+@needs_bash
+def test_training_line_runs_limits_adds_it_to_the_comment_and_fails_the_job(workspace):
+    env = _training_workspace(workspace, 'torque_limits = {"knee": 150.0}\n')
+    _run_step("Check robot models", env, workspace["cwd"])
+    result = _run_step("Check training setup", env, workspace["cwd"])
+    assert result.returncode == 0, result.stderr
+    out = _outputs(workspace["outputs"])
+    assert out["training-exit-code"] == "1"
+    comment = Path(out["markdown"]).read_text(encoding="utf-8")
+    assert comment.startswith("<!-- robocad-check -->")
+    assert "Training setup" in comment and "Could cost: a bad hardware session." in comment
+    final = _run_step("Pass or fail", {**env, "RC_CODE": out["exit-code"], "RC_TRAINING_CODE": out["training-exit-code"]}, workspace["cwd"])
+    assert final.returncode == 1 and "training setup" in final.stdout
+
+
+@needs_bash
+def test_training_mismatch_reported_but_not_blocking_with_training_fail_on_never(workspace):
+    env = {**_training_workspace(workspace, 'torque_limits = {"knee": 150.0}\n'), "RC_TRAINING_FAIL_ON": "never"}
+    _run_step("Check robot models", env, workspace["cwd"])
+    _run_step("Check training setup", env, workspace["cwd"])
+    out = _outputs(workspace["outputs"])
+    final = _run_step("Pass or fail", {**env, "RC_CODE": "0", "RC_TRAINING_CODE": out["training-exit-code"]}, workspace["cwd"])
+    assert final.returncode == 0
+
+
+@needs_bash
+def test_training_that_agrees_passes_and_no_training_input_does_nothing(workspace):
+    env = _training_workspace(workspace, 'torque_limits = {"knee": 45.0}\n')
+    _run_step("Check robot models", env, workspace["cwd"])
+    _run_step("Check training setup", env, workspace["cwd"])
+    assert _outputs(workspace["outputs"])["training-exit-code"] == "0"
+    workspace["outputs"].write_text("", encoding="utf-8")
+    result = _run_step("Check training setup", {**env, "RC_TRAINING": ""}, workspace["cwd"])
+    assert result.returncode == 0 and _outputs(workspace["outputs"])["training-exit-code"] == "0"
+
+
+@needs_bash
+def test_training_line_that_cannot_be_read_is_an_error(workspace):
+    env = {**_training_workspace(workspace, 'x = 1\n'), "RC_TRAINING": "robot/r.urdf train/missing.py\n"}
+    _run_step("Check robot models", env, workspace["cwd"])
+    _run_step("Check training setup", env, workspace["cwd"])
+    out = _outputs(workspace["outputs"])
+    assert out["training-exit-code"] == "2"
+    final = _run_step("Pass or fail", {**env, "RC_CODE": "0", "RC_TRAINING_CODE": "2"}, workspace["cwd"])
+    assert final.returncode == 2
+
+
+@needs_bash
+def test_a_training_repo_with_no_model_file_of_its_own_is_not_an_error(workspace):
+    cwd = workspace["cwd"]
+    shutil.rmtree(cwd / "clean_bot")
+    env = _training_workspace(workspace, 'torque_limits = {"knee": 150.0}\n')
+    shutil.move(str(cwd / "robot"), str(cwd.parent / "lib_robot"))
+    env = {**env, "RC_TRAINING": f"{(cwd.parent / 'lib_robot' / 'r.urdf').as_posix()} train/cfg.py\n", "RC_PUSH_BEFORE": ""}
+    _run_step("Check robot models", env, cwd)
+    out = _outputs(workspace["outputs"])
+    assert out["exit-code"] == "0"
+    _run_step("Check training setup", env, cwd)
+    out = _outputs(workspace["outputs"])
+    comment = Path(out["markdown"]).read_text(encoding="utf-8")
+    assert comment.startswith("<!-- robocad-check -->") and "No robot model files in this repository" in comment
+    assert "Training setup" in comment and out["training-exit-code"] == "1"

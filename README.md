@@ -24,6 +24,7 @@ Some findings name their cause directly:
 - A xacro that reads a launch argument it never declares (`$(arg X)` with no `<xacro:arg name="X" default="...">`) says how a ROS launch file passes it, instead of only the parser's error.
 - `rest_outside_limits` on an MJCF also judges each `<key>`: a keyframe that starts a limited joint outside its own range (by more than 1% of the range) turns the row to warn and names the key and joints.
 - `inertia_units` lists a link with mass but an all-zero inertia under `no_inertia` (`inertia_zeroish` names it) rather than calling it a unit error, and prints each flagged link's ratio.
+- 0.1.21: every fail and warn finding ends with what it could cost: a wasted training run, a bad hardware session, or a result that won't carry over (also an `impact` key in the JSON). The GitHub Action checks the training setup too: give it `training` lines (robot file and training configs, as for `robocad-check limits`: motor limits, plus drive gains, armature and timing where both sides state them or you pass the timing flags) and every push and pull request compares them, in the same comment and job summary, with a cost line. A robot file inside an installed package is written `pkg:NAME/path`. `init-ci --training "MODEL CONFIG..."` writes it. Passive joints inside a loop an `<equality>` closes are no longer warned as +-pi placeholders: the loop sets their angle.
 - 0.1.20: every fail and warn row carries a `cost`: one plain sentence on what the finding costs in simulation, from the row's own numbers and one named law (angular acceleration = torque / inertia; inertia grows with mass x size squared), or MuJoCo's own error text where MuJoCo refuses to load the defect. It is a `cost` key in the JSON report a `cost` line under each finding in the console, and a **Cost:** line in the `--markdown` summary; a row with nothing to measure gets none rather than a guess.
 - 0.1.19: `robocad-check init-ci` sets up the GitHub Action in one command: it writes `.github/workflows/robocad-check.yml` (one pull request comment, the check fails at `--fail-on`), with `--baseline` records today's findings so only new ones block, and prints the badge. The badge now links to the repository's live report: the browser checker downloads the public files at that commit from GitHub and runs the same checks in the tab, nothing stored.
 - 0.1.18: `limits` follows an MJCF split over several files (`<include>`, spliced in as MuJoCo does; each value names the file it sits in) and compares the drive's gains, joint by joint: stiffness and damping in an Isaac Lab actuator config against the MJCF's position actuators (stiffness = kp; damping = the joint's damping plus the actuator's kv). It also shows the physics step and the policy period on both sides (`--sim-dt`, `--decimation`, `--mujoco-decimation` when the files do not set them). Each gain that differs gets its ratio range and what it can do to the policy, worded as a question, since a gain tuned per simulator may be deliberate.
@@ -167,8 +168,27 @@ A fuller example is in `examples/robot-ci.yml`.
 | `upload-sarif` | `true` | Upload SARIF to code scanning. Private repositories need GitHub Advanced Security; the step may fail without failing the job. |
 | `python-version` | `3.12` | Python for the checks (3.10 or newer). |
 | `package` | | Install this instead (a wheel path, URL or folder). For testing a build. |
+| `training` | | Training setups to check, one per line: `MODEL CONFIG [CONFIG...]` with any `robocad-check limits` flags. Runs on every push and pull request. A file inside an installed package is `pkg:NAME/path`. |
+| `training-packages` | | Packages a `training` line reads with `pkg:` (an asset library), one per line. Installed as wheels with `--no-deps`: their files are read, nothing in them is imported. |
+| `training-fail-on` | `warn` | `warn` fails the job when a training setup differs from its robot file; `never` only reports it. |
 
-Outputs: `exit-code` (0 clean, 1 findings, 2 a file or the baseline could not be read), `verdict`, `fails`, `warns`, and the paths `json`, `sarif`, `junit`, `markdown`.
+Outputs: `exit-code` (0 clean, 1 findings, 2 a file or the baseline could not be read), `training-exit-code` (0 agrees or none given, 1 differs, 2 could not compare), `verdict`, `fails`, `warns`, and the paths `json`, `sarif`, `junit`, `markdown`.
+
+### The training setup in the same check
+
+A training repository often takes its robot file from a library rather than holding it. Name both sides and the check compares them on every push and pull request, whatever changed:
+
+```yaml
+      - uses: satyamdas03/robocad-check@v1
+        with:
+          comment: "true"
+          training: |
+            pkg:assetlib/robots/biped/biped.xml pkg:assetlib/robots/biped/biped_constants.py src/train/env_cfg.py
+          training-packages: |
+            assetlib
+```
+
+Or in one command: `robocad-check init-ci --training "pkg:assetlib/robots/biped/biped.xml src/train/env_cfg.py" --training-package assetlib`. With training lines the workflow runs on every change, since a pull request may touch only a training config.
 
 In the Action, `.xacro` files are skipped (run xacro in an earlier step and check the URDF it writes), `.xml` files are checked only when their root is `<mujoco>`, and USD files are checked only with `usd: "true"`.
 

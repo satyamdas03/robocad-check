@@ -261,6 +261,9 @@ class MjcfDoc:
     timestep_set: bool = False
     integrator: str = "Euler"  # <option integrator>, MuJoCo's default Euler
     eulerdamp: bool = True  # <option><flag eulerdamp>: Euler integrates joint damping implicitly unless disabled
+    # <equality>: (kind, first, second) for connect / weld (body names; "" = the world body) and joint
+    # (joint names; "" = none). A connect or weld given by sites is kept as ("site", "", "").
+    equality: list[tuple[str, str, str]] = field(default_factory=list)
 
     def body_name(self, index: int) -> str:
         return self.bodies[index].name or f"body_{index}"
@@ -667,6 +670,17 @@ def _read_root(root, doc: MjcfDoc) -> MjcfDoc:
             if isinstance(child.tag, str) and child.tag == "body":
                 read_body(child, 0, "main")
 
+    for section in root.findall("equality"):
+        for child in section:
+            if not isinstance(child.tag, str):
+                continue
+            if child.tag in ("connect", "weld"):
+                if child.get("body1") is not None:
+                    doc.equality.append((child.tag, child.get("body1") or "", child.get("body2") or ""))
+                else:
+                    doc.equality.append(("site", "", ""))
+            elif child.tag == "joint":
+                doc.equality.append(("joint", child.get("joint1") or "", child.get("joint2") or ""))
     for keyframe in root.findall("keyframe"):
         for key in keyframe.findall("key"):
             doc.keyframes.append({"name": key.get("name") or "", "qpos": _floats(key.get("qpos"))})

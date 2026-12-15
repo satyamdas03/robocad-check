@@ -713,6 +713,73 @@ def explain_units(rows: list[dict], raw: dict[str, float] | None, scaled: dict[s
     return out
 
 
+def _loop_bodies(parent: list[int], first: int, second: int) -> set[int]:
+    """Bodies whose joints a loop closed between ``first`` and ``second`` constrains: both tree paths up
+    to (not including) their common ancestor, whose own joint moves the whole loop."""
+    up = []
+    node = first
+    while node >= 0:
+        up.append(node)
+        node = parent[node]
+    seen = set(up)
+    other = []
+    node = second
+    while node >= 0 and node not in seen:
+        other.append(node)
+        node = parent[node]
+    common = node
+    return set(up[: up.index(common)] if common in up else up) | set(other)
+
+
+def _closed_loop_joints_read(doc) -> set[str]:
+    """Hinge and slide joints inside a loop an <equality> connect / weld / joint closes, from the file."""
+    parent = [body.parent for body in doc.bodies]
+    index = {doc.body_name(i): i for i in range(len(doc.bodies))}
+    every = [(joint, body.index) for body in doc.bodies for joint in body.joints]
+    names = {id(joint): (joint.name or f"joint_{n}") for n, (joint, _) in enumerate(every)}
+    inside: set[str] = set()
+    for kind, first, second in doc.equality:
+        if kind == "joint":
+            inside.update(name for name in (first, second) if name)
+            continue
+        if kind == "site" or first not in index:
+            continue
+        bodies = _loop_bodies(parent, index[first], index.get(second or "world", 0))
+        inside.update(names[id(joint)] for joint, body in every if body in bodies)
+    return inside
+
+
+def _closed_loop_joints_compiled(path: str | Path) -> set[str]:
+    """``_closed_loop_joints_read`` from the model MuJoCo compiles (includes resolved)."""
+    import mujoco
+
+    model = mujoco.MjModel.from_xml_path(str(path))
+    parent = [int(model.body_parentid[b]) if b else -1 for b in range(model.nbody)]
+
+    def body_of(kind: int, obj: int) -> int:
+        if kind == int(mujoco.mjtObj.mjOBJ_SITE):
+            return int(model.site_bodyid[obj])
+        return obj
+
+    inside: set[str] = set()
+    for e in range(model.neq):
+        kind = int(model.eq_type[e])
+        a, b = int(model.eq_obj1id[e]), int(model.eq_obj2id[e])
+        if kind == int(mujoco.mjtEq.mjEQ_JOINT):
+            for j in (a, b):
+                if j >= 0:
+                    inside.add(mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, j) or f"joint_{j}")
+            continue
+        if kind not in (int(mujoco.mjtEq.mjEQ_CONNECT), int(mujoco.mjtEq.mjEQ_WELD)):
+            continue
+        objtype = int(model.eq_objtype[e]) if hasattr(model, "eq_objtype") else int(mujoco.mjtObj.mjOBJ_BODY)
+        bodies = _loop_bodies(parent, body_of(objtype, a), body_of(objtype, max(b, 0)))
+        for j in range(model.njnt):
+            if int(model.jnt_bodyid[j]) in bodies:
+                inside.add(mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, j) or f"joint_{j}")
+    return inside
+
+
 def mjcf_joint_rows(path: str | Path) -> dict[str, dict] | None:
     """``limits`` and ``effort_velocity`` for an MJCF, or None when the file does not read or has no hinge
     or slide joint (the frozen rows stand). Read from the file (``mjcf_reader``); a file that uses an
@@ -736,7 +803,14 @@ def mjcf_joint_rows(path: str | Path) -> dict[str, dict] | None:
         moving, acts = _reader_joints(doc)
     if not moving:
         return None
-    unlimited, inverted, placeholder = [], [], []
+    if doc.unsupported:
+        try:
+            loop = _closed_loop_joints_compiled(path)
+        except Exception:
+            loop = set()
+    else:
+        loop = _closed_loop_joints_read(doc)
+    unlimited, inverted, placeholder, closed_loop = [], [], [], []
     for name, kind, limited, (low, high) in moving:
         if not limited:
             unlimited.append(name)
@@ -744,12 +818,18 @@ def mjcf_joint_rows(path: str | Path) -> dict[str, dict] | None:
         if low > high:
             inverted.append(name)
         if kind == "hinge" and abs(low + 3.1416) < 0.01 and abs(high - 3.1416) < 0.01:
-            placeholder.append(name)
+            # 15 Dec 2026 (Kangaroo): a passive joint inside a loop an <equality> closes takes its angle
+            # from the loop, so a +-pi range there is not a missing stop.
+            (closed_loop if name in loop and not acts.get(name) else placeholder).append(name)
     bad = inverted or placeholder
     note = f' Unlimited by design (no range, or limited="false"): {_listed(unlimited)}.' if unlimited else ""
+    if closed_loop:
+        note += (f" Passive joints in a closed loop (an <equality> sets their angle), so +-pi there is not a"
+                 f" missing stop: {_listed(closed_loop)}.")
     limits = {
         "id": "limits", "status": "warn" if bad else "pass",
-        "measured": {"examined": len(moving), "missing": [], "inverted": inverted, "placeholder": placeholder, "unlimited": unlimited},
+        "measured": {"examined": len(moving), "missing": [], "inverted": inverted, "placeholder": placeholder, "unlimited": unlimited,
+                     "closed_loop": closed_loop},
         "threshold": {"rule": MJCF_LIMITS_RULE},
         "explanation": ("limits inverted or placeholder" if bad else "Every limited joint carries a usable range.") + note,
     }
