@@ -119,7 +119,10 @@ def to_markdown(files, *, exit_code: int, fail_on: str, selection: dict, baselin
                 if more > 0:
                     where += f", +{more} more"
                 status = ICON[row["status"]] + (" (baseline)" if row.get("baseline") == "unchanged" else "")
-                lines.append(f"| {status} | {_code(row['id'])} | {_text(row.get('explanation', ''))} | {where} |")
+                found = _text(row.get('explanation', ''))
+                if row.get("cost"):
+                    found += "<br>**Cost:** " + _text(row["cost"])
+                lines.append(f"| {status} | {_code(row['id'])} | {found} | {where} |")
         else:
             lines.append("No fail or warn rows.")
         skipped = [row["id"] for row in report.rows if row.get("status") == "skipped"]

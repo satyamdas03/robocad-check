@@ -615,6 +615,8 @@ def main(argv: list[str] | None = None) -> int:
                     else:
                         where = ", ".join(f"{loc['name'] or 'file'}:{loc['line']}" for loc in locations)
                     print(f"  {row['status']:<5} {row['id']:<20} {row.get('explanation', '')} [{where}]")
+                    if row.get("cost"):
+                        print(f"  {'':<5} {'cost':<20} {row['cost']}")
             for sentence in fix_sentences.get(item.path, []):
                 print(f"  fix   {sentence}")
         if selection["note"]:

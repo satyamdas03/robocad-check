@@ -246,6 +246,10 @@ def check_file(path: Path, root: Path, mesh_roots: list[Path], *, compare: Path 
     refused = report is not None and any(row.get("id") == "mesh_path_unsafe" for row in report.rows)
     if report is not None and limits_configs and report.status == "checked" and report.format in ("urdf", "mjcf") and not refused:
         report.rows.append(_limits_row(path, root, limits_configs, report.format))
+    if report is not None and report.status == "checked":
+        from robocad_check import cost
+
+        cost.attach(report.rows, report.format)
     return report
 
 
