@@ -14,7 +14,7 @@ import sys
 import textwrap
 from pathlib import Path
 
-from robocad_check import __version__, baseline, core, datasheet, default_pose, engine, fixer, isaac_cfg, limits, maker, meshes, one_change, report, trainpath, zero_action
+from robocad_check import __version__, baseline, core, datasheet, default_pose, engine, fixer, init_ci, isaac_cfg, limits, maker, meshes, one_change, report, trainpath, zero_action
 
 
 
@@ -357,10 +357,16 @@ def limits_main(argv: list[str]) -> int:
     return result["exit_code"]
 
 
+
+def init_ci_main(argv: list[str]) -> int:
+    """``robocad-check init-ci``: set up the GitHub Action in one command (workflow, optional baseline, badge)."""
+    return init_ci.main(argv, main)
+
+
 SUBCOMMANDS = {
     "gen-cfg": gen_cfg_main, "check-cfg": check_cfg_main, "datasheet": datasheet_main, "maker-values": maker_values_main,
     "default-pose": default_pose_main, "one-change": one_change_main, "limits": limits_main,
-    "zero-action": zero_action_main,
+    "zero-action": zero_action_main, "init-ci": init_ci_main,
 }
 
 

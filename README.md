@@ -24,6 +24,7 @@ Some findings name their cause directly:
 - A xacro that reads a launch argument it never declares (`$(arg X)` with no `<xacro:arg name="X" default="...">`) says how a ROS launch file passes it, instead of only the parser's error.
 - `rest_outside_limits` on an MJCF also judges each `<key>`: a keyframe that starts a limited joint outside its own range (by more than 1% of the range) turns the row to warn and names the key and joints.
 - `inertia_units` lists a link with mass but an all-zero inertia under `no_inertia` (`inertia_zeroish` names it) rather than calling it a unit error, and prints each flagged link's ratio.
+- 0.1.19: `robocad-check init-ci` sets up the GitHub Action in one command: it writes `.github/workflows/robocad-check.yml` (one pull request comment, the check fails at `--fail-on`), with `--baseline` records today's findings so only new ones block, and prints the badge. The badge now links to the repository's live report: the browser checker downloads the public files at that commit from GitHub and runs the same checks in the tab, nothing stored.
 - 0.1.18: `limits` follows an MJCF split over several files (`<include>`, spliced in as MuJoCo does; each value names the file it sits in) and compares the drive's gains, joint by joint: stiffness and damping in an Isaac Lab actuator config against the MJCF's position actuators (stiffness = kp; damping = the joint's damping plus the actuator's kv). It also shows the physics step and the policy period on both sides (`--sim-dt`, `--decimation`, `--mujoco-decimation` when the files do not set them). Each gain that differs gets its ratio range and what it can do to the policy, worded as a question, since a gain tuned per simulator may be deliberate.
 - 0.1.17: `inertia_placeholder` is a fail, not a warn, when a round placeholder tensor is less inertia than any body of that mass can have (below a solid ball of osmium, the densest element), for example 0.001 on every axis of a 10 kg body. New `name_chars` row (warn): a link or joint name holding a quote mark, `<`, `>`, `&`, a backtick, a control character or edge spaces, usually an XML escape gone wrong.
 - 0.1.16: `effort_velocity` no longer holds a `<mimic>` joint to effort and velocity: a mimic joint follows another joint and has no drive of its own. It is listed under `mimic_skipped`, and a row that changes keeps the earlier verdict in `tier1_status`. A mimic joint that states both is not listed.
@@ -33,6 +34,16 @@ Some findings name their cause directly:
 - `limits` compares armature too: a training config's `dof_armature_list = [0.03] * 23` against an MJCF that sets 0.05 on 8 joints and nothing (0) on the other 15 reports all 23 (see Joint limits against training configs). A top-level `NAME = RobotConfig(dof_names=[...], ...)` is its own column, and only the column that loads the model is compared.
 - On an MJCF, `contact_at_rest` and `servo_chatter` run a few simulated steps (command line only; the browser checker does not run MuJoCo). `contact_at_rest`: for each `<key>` (or `qpos0` when there is none), contacts deeper than 10 mm between geoms not both fixed to the world; held for 0.1 s with the position servos at that pose, a body in such a contact reaching 2 m/s is thrown. A keyframe that throws a body is a warn (a stand key with both soles 66 mm in the floor); deep contacts that throw nothing, or at `qpos0` only, are info. `servo_chatter` (info, not counted): each position servo nudged 0.01 rad off target with gravity off keeps flipping its velocity sign at the step rate and does not settle, typically a `forcerange` reached within a few mrad of error, so the servo is bang-bang.
 - In a folder scan, two models of the same robot (files sharing at least 3 link names, and at least half of the smaller file's) with a link mass one digit apart (2.2556 kg in one, 0.2556 kg in the other) each get a `sibling_mass_typo` info row naming the other file. `--compare` then compares every link mass of the pair.
+
+## Check every pull request: one command
+
+```
+pip install robocad-check
+robocad-check init-ci            # add --baseline to block only new findings, --fail-on warn to block warnings too
+git add .github/workflows/robocad-check.yml && git commit -m "Check robot models on every pull request"
+```
+
+`init-ci` writes a workflow like the one below (it will not overwrite one without `--force`) and prints the badge for your README.
 
 ## Check every pull request: copy one file
 
@@ -64,11 +75,13 @@ Already have findings you will fix later? Run `robocad-check . --write-baseline 
 
 ## Checked with RoboCAD badge
 
-For a repository whose models pass, or whose findings are fixed:
+For a public repository whose models pass, or whose findings are fixed. The badge opens the repository's live report: the browser checker downloads the robot files at that commit from GitHub and runs the same checks in the tab (public repositories only; nothing is stored, nothing is sent back). `robocad-check init-ci` prints it with your repository filled in.
 
 ```markdown
-[![Checked with RoboCAD](https://img.shields.io/badge/checked%20with-RoboCAD-0070a8)](https://robocad-twin-check.netlify.app/)
+[![Checked with RoboCAD](https://img.shields.io/badge/checked%20with-RoboCAD-0070a8)](https://robocad-twin-check.netlify.app/#/repo?repo=OWNER/NAME)
 ```
+
+Add `&sha=COMMIT` to pin the report to one commit, or `&path=FILE` to pick one model in a repository that holds several.
 
 ## Options
 
