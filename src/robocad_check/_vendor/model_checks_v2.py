@@ -54,13 +54,16 @@ from robocad_check._vendor import model_checks_extra as extra
 from robocad_check._vendor.mjcf_reader import principal_moments
 from robocad_check._vendor import model_checks_gaps as gaps
 from robocad_check._vendor import model_checks_joints as joints
+from robocad_check._vendor import model_checks_load as load
 from robocad_check._vendor import model_checks_sim as sim
 
 ORDER = [
     "parse", "mesh_missing", "mass_nonpositive", "mass_tiny", "inertia_pd", "inertia_triangle",
     "inertia_units", "inertia_zeroish", "com_outside", "mesh_scale", "axis_invalid", "limits",
-    "effort_velocity", "tree", "total_mass", *extra.ORDER, *gaps.ORDER, collision.COLLISION_ID, sim.SIM_ID,
+    "effort_velocity", "tree", "total_mass", *extra.ORDER, *gaps.ORDER, load.LOAD_ID, collision.COLLISION_ID, sim.SIM_ID,
 ]
+# An MJCF report has every row but com_far, which reads URDF only (17 Dec 2026).
+MJCF_ORDER = [rid for rid in ORDER if rid != load.LOAD_ID]
 
 BARE_NOTE = "MJCF reading: a body with zero mass and a zero tensor states no inertial."
 TRIANGLE_NOTE = "A tensor with products of inertia is judged on its principal moments, as MuJoCo reads it."
@@ -990,7 +993,9 @@ def checks(
     rows = explain_units(rows, mesh_diagonals, extra_mesh_diagonals)
     if is_mjcf(path):
         extra_rows = keyframe_rows(extra_rows, path)
-    return rows + extra_rows + gap_rows + [collision.check_collision_duplicate(path), sim.check_sim_notes(path)]
+    # com_far reads the URDF text, with no mesh files (17 Dec 2026); an MJCF report does not carry it yet.
+    load_rows = [] if is_mjcf(path) else [load.check_com_far(path)]
+    return rows + extra_rows + gap_rows + load_rows + [collision.check_collision_duplicate(path), sim.check_sim_notes(path)]
 
 
 def is_xacro(path: str | Path) -> bool:

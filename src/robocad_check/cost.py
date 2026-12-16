@@ -115,6 +115,25 @@ def _com_outside(m: dict, fmt: str) -> str | None:
             f"is off by up to mass x g x {_n(mm)} mm.")
 
 
+def _com_far(m: dict, fmt: str) -> str | None:
+    def listed(key: str) -> list[dict]:
+        value = m.get(key)
+        return [i for i in value if isinstance(i, dict)] if isinstance(value, list) else []
+
+    over = [o for o in listed("overloaded") if o.get("effort")]
+    if over:
+        worst = max(over, key=lambda o: o["need"] / o["effort"])
+        return (f"At the zero pose {worst['joint']} needs {_n(worst['need'])} {worst.get('unit', 'N m')} to hold the robot "
+                f"against its {_n(worst['effort'])} {worst.get('unit', 'N m')} limit ({_n(worst['need'] / worst['effort'])}x), "
+                "so a policy trained on this file learns to hold a body the real motors cannot hold.")
+    worst = _worst(listed("far"), "outside_m")
+    if not worst:
+        return None
+    mm = worst["outside_m"] * 1000
+    return (f"{worst['link']}'s centre of mass sits {_n(mm)} mm outside its part, so gravity pulls on a lever "
+            f"{_n(mm)} mm longer than the part allows and every joint above it is loaded by mass x g x that lever.")
+
+
 def _mesh_scale(m: dict, fmt: str) -> str | None:
     worst = _worst(m.get("suspects", []), "diagonal_m")
     if not worst:
@@ -361,6 +380,7 @@ COSTS: dict[str, Callable[[dict, str], str | None]] = {
     "inertia_units": _inertia_units,
     "inertia_zeroish": _inertia_zeroish,
     "com_outside": _com_outside,
+    "com_far": _com_far,
     "mesh_scale": _mesh_scale,
     "axis_invalid": _axis_invalid,
     "limits": _limits,
@@ -396,7 +416,7 @@ IMPACT: dict[str, str] = {
     **{rid: WASTED for rid in (
         "parse", "mesh_missing", "mass_nonpositive", "mass_tiny", "inertia_pd", "inertia_triangle", "axis_invalid",
         "tree", "xml_strict", "mesh_path_unsafe", "inertial_missing", "collision_duplicate", "contact_at_rest",
-        "references_missing", "joint_range_zero", "limits_zero_range", "name_chars")},
+        "references_missing", "joint_range_zero", "limits_zero_range", "name_chars", "com_far")},
     **{rid: HARDWARE for rid in ("limits", "effort_velocity", "rest_outside_limits", "zero_action")},
     **{rid: CARRY for rid in (
         "inertia_units", "inertia_zeroish", "inertia_too_large", "inertia_repeated", "inertia_placeholder",
