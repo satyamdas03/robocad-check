@@ -49,6 +49,7 @@ import tempfile
 from pathlib import Path
 
 from robocad_check._vendor import model_checks as tier1
+from robocad_check._vendor import model_checks_angle as angle
 from robocad_check._vendor import model_checks_collision as collision
 from robocad_check._vendor import model_checks_extra as extra
 from robocad_check._vendor.mjcf_reader import principal_moments
@@ -62,8 +63,9 @@ ORDER = [
     "inertia_units", "inertia_zeroish", "com_outside", "mesh_scale", "axis_invalid", "limits",
     "effort_velocity", "tree", "total_mass", *extra.ORDER, *gaps.ORDER, load.LOAD_ID, collision.COLLISION_ID, sim.SIM_ID,
 ]
-# An MJCF report has every row but com_far, which reads URDF only (17 Dec 2026).
-MJCF_ORDER = [rid for rid in ORDER if rid != load.LOAD_ID]
+# ORDER is a URDF report. An MJCF report has range_units (MJCF only) where com_far (URDF only) sits,
+# 17 Dec 2026.
+MJCF_ORDER = [angle.RANGE_ID if rid == load.LOAD_ID else rid for rid in ORDER]
 
 BARE_NOTE = "MJCF reading: a body with zero mass and a zero tensor states no inertial."
 TRIANGLE_NOTE = "A tensor with products of inertia is judged on its principal moments, as MuJoCo reads it."
@@ -993,8 +995,9 @@ def checks(
     rows = explain_units(rows, mesh_diagonals, extra_mesh_diagonals)
     if is_mjcf(path):
         extra_rows = keyframe_rows(extra_rows, path)
-    # com_far reads the URDF text, with no mesh files (17 Dec 2026); an MJCF report does not carry it yet.
-    load_rows = [] if is_mjcf(path) else [load.check_com_far(path)]
+    # com_far reads the URDF text, with no mesh files (17 Dec 2026); an MJCF report carries range_units
+    # (joint ranges written in radians in a degree-mode file) in its place.
+    load_rows = [angle.check_range_units(path)] if is_mjcf(path) else [load.check_com_far(path)]
     return rows + extra_rows + gap_rows + load_rows + [collision.check_collision_duplicate(path), sim.check_sim_notes(path)]
 
 

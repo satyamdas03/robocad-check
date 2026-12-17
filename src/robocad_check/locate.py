@@ -67,6 +67,7 @@ def targets(row: dict) -> list[Target]:
         "inertia_mirror": lambda: link([n for f in m.get("flagged") or [] if isinstance(f, dict) for n in _names([f.get("left"), f.get("right")])]),
         "inertia_frame": lambda: link(_field(m.get("links"), "link")),
         "collision_duplicate": lambda: link(_field(m.get("duplicates"), "link")),
+        "range_units": lambda: joint(_field(m.get("suspects"), "joint")),
         "config_limits": lambda: joint(_field(m.get("differ"), "joint")),
         # The strict parser's own line in the model file; an included file's problem points at line 1.
         "xml_strict": lambda: [Target("line", str(f["line"])) for f in m.get("files") or []

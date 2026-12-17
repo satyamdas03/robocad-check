@@ -134,6 +134,20 @@ def _com_far(m: dict, fmt: str) -> str | None:
             f"{_n(mm)} mm longer than the part allows and every joint above it is loaded by mass x g x that lever.")
 
 
+def _range_units(m: dict, fmt: str) -> str | None:
+    suspects = [s for s in m.get("suspects", []) if isinstance(s, dict) and s.get("stated")]
+    if not suspects:
+        return None
+    first = suspects[0]
+    top = max((abs(v) for v in first["stated"]), default=0.0)
+    if not any(s.get("applied") for s in suspects):
+        return (f"No limit is applied to these joints, so in contact they bend past their real stops; turning the limits "
+                f"on as written would stop {first['joint']} at {_n(top)} degrees ({_n(math.radians(top))} rad) instead "
+                f"of {_n(top)} rad.")
+    return (f"{first['joint']} moves {_n(top)} degrees where {_n(top)} rad ({_n(math.degrees(top))} degrees) was meant, "
+            "so the robot trains and is judged with joints that barely move.")
+
+
 def _mesh_scale(m: dict, fmt: str) -> str | None:
     worst = _worst(m.get("suspects", []), "diagonal_m")
     if not worst:
@@ -381,6 +395,7 @@ COSTS: dict[str, Callable[[dict, str], str | None]] = {
     "inertia_zeroish": _inertia_zeroish,
     "com_outside": _com_outside,
     "com_far": _com_far,
+    "range_units": _range_units,
     "mesh_scale": _mesh_scale,
     "axis_invalid": _axis_invalid,
     "limits": _limits,
@@ -416,7 +431,7 @@ IMPACT: dict[str, str] = {
     **{rid: WASTED for rid in (
         "parse", "mesh_missing", "mass_nonpositive", "mass_tiny", "inertia_pd", "inertia_triangle", "axis_invalid",
         "tree", "xml_strict", "mesh_path_unsafe", "inertial_missing", "collision_duplicate", "contact_at_rest",
-        "references_missing", "joint_range_zero", "limits_zero_range", "name_chars", "com_far")},
+        "references_missing", "joint_range_zero", "limits_zero_range", "name_chars", "com_far", "range_units")},
     **{rid: HARDWARE for rid in ("limits", "effort_velocity", "rest_outside_limits", "zero_action")},
     **{rid: CARRY for rid in (
         "inertia_units", "inertia_zeroish", "inertia_too_large", "inertia_repeated", "inertia_placeholder",

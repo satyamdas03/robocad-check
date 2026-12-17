@@ -206,6 +206,7 @@ class MjJoint:
     actfrc_limited: bool = False
     actfrc_range: tuple[float, float] = (0.0, 0.0)
     axis: tuple[float, float, float] = (0.0, 0.0, 1.0)  # the stated axis (default 0 0 1), normalised as MuJoCo compiles it
+    stated_range: tuple[float, float] | None = None  # the range as written, before the compiler's angle unit (None: no range)
 
 
 @dataclass
@@ -231,6 +232,7 @@ class MjActuator:
     kp: float | None = None
     kv: float | None = None
     kv_read: bool = True
+    name: str = ""
 
 
 @dataclass
@@ -264,6 +266,8 @@ class MjcfDoc:
     # <equality>: (kind, first, second) for connect / weld (body names; "" = the world body) and joint
     # (joint names; "" = none). A connect or weld given by sites is kept as ("site", "", "").
     equality: list[tuple[str, str, str]] = field(default_factory=list)
+    angle_degree: bool = True  # <compiler angle>: MuJoCo's default is degree
+    compiler: bool = False  # the file (with its includes) has a <compiler> element
 
     def body_name(self, index: int) -> str:
         return self.bodies[index].name or f"body_{index}"
@@ -342,6 +346,7 @@ def _actuator(tag: str, attrs: dict[str, str], chain: list[tuple[str, dict[str, 
         ctrl_flag = step.get("ctrllimited", ctrl_flag)
     act = MjActuator(
         tag=tag,
+        name=attrs.get("name") or "",
         joint=attrs.get("joint") or attrs.get("jointinparent") or None,
         gear=gear,
         forcelimited=_limited(force_flag, force, autolimits),
@@ -509,6 +514,7 @@ def _read_root(root, doc: MjcfDoc) -> MjcfDoc:
     eulerseq = "xyz"  # an invalid sequence (MuJoCo refuses it) is read as xyz
     autolimits = True
     for compiler in root.findall("compiler"):
+        doc.compiler = True
         if compiler.get("angle") is not None:
             angle_degree = compiler.get("angle") != "radian"
         if compiler.get("eulerseq") is not None:
@@ -525,6 +531,7 @@ def _read_root(root, doc: MjcfDoc) -> MjcfDoc:
             if value is not None and (bad is None or value == bad):
                 doc.unsupported.append(f'compiler {attr}="{value}"')
     angle = (math.pi / 180.0) if angle_degree else 1.0
+    doc.angle_degree = angle_degree
     for option in root.findall("option"):  # a later <option> overrides an earlier one, as in MuJoCo
         if option.get("timestep") is not None:
             doc.timestep = _num(option.get("timestep"), doc.timestep)
@@ -658,6 +665,7 @@ def _read_root(root, doc: MjcfDoc) -> MjcfDoc:
                         actfrc_limited=_limited(attrs.get("actuatorfrclimited", "auto"), actfrc, autolimits),
                         actfrc_range=actfrc,
                         axis=tuple(v / norm for v in axis) if norm > 0 else (0.0, 0.0, 0.0),
+                        stated_range=(rng[0], rng[1]) if has_range else None,
                     )
                 )
             elif child.tag == "geom":
