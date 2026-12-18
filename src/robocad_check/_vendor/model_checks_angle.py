@@ -21,10 +21,17 @@ and when the small ranges are written but not applied (``limited="false"``, or `
 with no ``limited``); ``pass`` in radian mode, when a range reads as degrees, or when no hinge / ball
 joint states a range; ``skipped`` on a URDF (radians by definition) and on a file that does not parse.
 An MJCF report carries this row; a URDF report does not. The site mirrors it word for word.
+
+0.1.24 (18 Dec 2026): a file with no ``<compiler>`` passes when another ``.xml`` in the same folder
+includes it and sets ``angle="radian"``. Found on a published arm whose ``scene.xml`` reads
+``<include file="arm.xml"/>`` then ``<compiler angle="radian"/>``; MuJoCo reads the ranges as radians
+with the compiler before or after the include. Only the same folder is read (MuJoCo resolves an
+include against the main file's folder), and only files that include this one by name.
 """
 from __future__ import annotations
 
 import math
+import re
 from pathlib import Path
 
 from robocad_check._vendor import mjcf_reader
@@ -32,6 +39,8 @@ from robocad_check._vendor import mjcf_reader
 RANGE_ID = "range_units"
 SMALL = 2.0 * math.pi + 0.01  # radians written as degrees: no applied range goes past this
 SHOWN = 12  # suspects listed in measured
+SIBLINGS_MAX = 200  # .xml files read in the folder when looking for a file that includes this one
+SIBLING_BYTES_MAX = 5_000_000
 
 THRESHOLD = {
     "rule": "degree mode (MuJoCo's default, no <compiler angle=\"radian\">) and every applied hinge / ball range "
@@ -56,6 +65,56 @@ IDLE = ('{n} hinge joint range(s) are written in radians in a degree-mode file, 
 TARGETS = (" {k} position actuator(s) command the same numbers in radians (ctrlrange is never converted): {act} "
            "drives toward {top} rad against a {stop} rad stop.")
 FIX = ' Add angle="radian" to <compiler>.'
+INCLUDED = ('This file has no <compiler>, and {files} in the same folder include(s) it and set(s) angle="radian", '
+            "so MuJoCo reads its joint ranges as radians.")
+
+_COMMENT = re.compile(r"<!--.*?-->", re.S)
+_INCLUDE = re.compile(r"<include\b[^>]*?\bfile\s*=\s*(\"([^\"]*)\"|'([^']*)')", re.S)
+_COMPILER = re.compile(r"<compiler\b([^>]*)>", re.S)
+_ANGLE = re.compile(r"\bangle\s*=\s*(\"([^\"]*)\"|'([^']*)')")
+
+
+def _bare(file: str) -> str:
+    """An include path with any leading "./" removed: a bare name means the same folder."""
+    while file.startswith("./"):
+        file = file[2:]
+    return file
+
+
+def includer_angle(text: str, name: str) -> str | None:
+    """For the MJCF ``text`` of another file in the same folder: ``"radian"`` or ``"degree"`` when it
+    includes the file called ``name`` (``<include file>`` resolved against its folder), else ``None``.
+    The last ``<compiler angle>`` it states wins; none stated is MuJoCo's default, degree."""
+    text = _COMMENT.sub("", text)
+    files = [(m.group(2) if m.group(2) is not None else m.group(3)).replace("\\", "/") for m in _INCLUDE.finditer(text)]
+    if not any(_bare(f) == name for f in files):
+        return None
+    angle = "degree"
+    for m in _COMPILER.finditer(text):
+        a = _ANGLE.search(m.group(1))
+        if a:
+            angle = (a.group(2) if a.group(2) is not None else a.group(3)).strip()
+    return angle
+
+
+def radian_includers(path: str | Path) -> list[str]:
+    """Names of the other ``.xml`` files in ``path``'s folder that include it and set angle="radian"."""
+    path = Path(path)
+    out = []
+    try:
+        siblings = sorted((p for p in path.parent.iterdir() if p.suffix.lower() == ".xml" and p.name != path.name and p.is_file()), key=lambda p: p.name)
+    except OSError:
+        return out
+    for other in siblings[:SIBLINGS_MAX]:
+        try:
+            if other.stat().st_size > SIBLING_BYTES_MAX:
+                continue
+            text = other.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if includer_angle(text, path.name) == "radian":
+            out.append(other.name)
+    return out
 
 
 def _row(status: str, measured: dict, explanation: str) -> dict:
@@ -75,8 +134,9 @@ def _small(rng: tuple[float, float]) -> bool:
     return abs(rng[0]) <= SMALL and abs(rng[1]) <= SMALL
 
 
-def range_units_doc(doc: mjcf_reader.MjcfDoc) -> dict:
-    """The range_units row for a read MJCF document."""
+def range_units_doc(doc: mjcf_reader.MjcfDoc, included_by: list[str] | None = None) -> dict:
+    """The range_units row for a read MJCF document. ``included_by``: the files in the same folder that
+    include it and set angle="radian" (``radian_includers``); they count only when it has no <compiler>."""
     if doc.error is not None:
         return _row("skipped", _empty(), NOT_PARSED)
     angle = "degree" if doc.angle_degree else "radian"
@@ -90,6 +150,10 @@ def range_units_doc(doc: mjcf_reader.MjcfDoc) -> dict:
         return _row("pass", measured, NO_RANGES)
     if not doc.angle_degree:
         return _row("pass", measured, RADIAN)
+    if not doc.compiler and included_by:
+        measured["angle"] = "radian"
+        measured["included_by"] = list(included_by)
+        return _row("pass", measured, INCLUDED.format(files=", ".join(included_by)))
     judged = applied or idle
     if not all(_small(j.stated_range) for j in judged):
         wide = next(j for j in judged if not _small(j.stated_range))
@@ -131,4 +195,5 @@ def check_range_units(path: str | Path) -> dict:
     path = Path(path)
     if path.suffix.lower() in (".urdf", ".xacro"):
         return _row("skipped", _empty(), NOT_MJCF)
-    return range_units_doc(mjcf_reader.read_mjcf(path, follow_includes=True))
+    doc = mjcf_reader.read_mjcf(path, follow_includes=True)
+    return range_units_doc(doc, radian_includers(path) if doc.error is None and not doc.compiler else None)

@@ -252,6 +252,44 @@ def welded_frames(model: tier1.RobotModel, welded: list[str] | set[str]) -> list
     return sorted(out)
 
 
+def exempt_frames_too_large(row: dict, frames: list[str], fmt: str) -> dict:
+    """``inertia_too_large`` without the welded marker frames (0.1.24, 18 Dec 2026). A dummy frame stated
+    as 1e-12 kg with a 1e-12 kg.m^2 tensor on a sized link breaks the m x d^2 bound by a factor of 100
+    and has no physical effect; the inertia rows already exempt it. Only a frame the row flagged is
+    taken out (``examined`` drops by one for each); an unchanged row comes back as it was."""
+    if row.get("id") != "inertia_too_large" or not frames:
+        return row
+    flagged = (row.get("measured") or {}).get("too_large") or []
+    out_names = sorted({item["link"] for item in flagged if item.get("link") in frames})
+    if not out_names:
+        return row
+    measured = dict(row["measured"])
+    measured["too_large"] = [item for item in flagged if item.get("link") not in out_names]
+    measured["examined"] = max(0, int(measured.get("examined", 0)) - len(out_names))
+    measured["exempt_welded_frames"] = out_names
+    n = len(measured["too_large"])
+    if n:
+        status, text = "fail", f"{n} link(s) carry more inertia than any body of that size and mass can have, often a copied placeholder; recompute it from the CAD solid."
+    elif measured["examined"]:
+        status, text = "pass", "Every examined link's inertia fits its size and mass."
+    else:
+        status, text = "skipped", "No link had both a positive mass and a known size, so the inertia bound was not checked."
+    note = (FRAME_NOTE_MJCF if fmt == "mjcf" else FRAME_NOTE_URDF).format(names=", ".join(out_names))
+    return {**row, "status": status, "measured": measured, "explanation": f"{text} {note}"}
+
+
+def inertia_frames(path: str | Path) -> list[str]:
+    """The welded marker frames of the model at ``path`` (``welded_frames``); empty when it does not read."""
+    if not is_mjcf(path):
+        model = tier1.load_urdf(path)
+        return [] if model.parse_error else welded_frames(model, urdf_welded(model))
+    model = tier1.load_mjcf(path)
+    if model.parse_error:
+        return []
+    structure = mjcf_structure(path)
+    return [] if structure is None else welded_frames(model, structure["welded"])
+
+
 def urdf_welded(model: tier1.RobotModel) -> list[str]:
     """URDF links attached by a fixed joint."""
     return sorted({joint.child for joint in model.joints if joint.kind == "fixed" and joint.child})
@@ -931,7 +969,7 @@ def stated_rows(path: str | Path) -> tuple[dict[str, dict], list[dict], list[dic
     # extra and gap rows: links sized from every geom that can be sized (a body with a missing mesh is not)
     joined, diagonals = extra.size_boxes(path)
     boxes = {name: (box[0], box[1], diagonals[name]) for name, box in joined.items()}
-    extra_rows = [gaps.not_checked_note(as_dict(r), not_checked, examined=left) if r.id != "rest_outside_limits" else as_dict(r)
+    extra_rows = [gaps.not_checked_note(exempt_frames_too_large(as_dict(r), frames, "mjcf"), not_checked, examined=left) if r.id != "rest_outside_limits" else as_dict(r)
                   for r in extra.run_extra(trimmed, diagonals=diagonals, boxes=boxes, starts=starts)]
     gap_rows = [gaps.not_checked_note(as_dict(r), not_checked, examined=left) if r.id == "inertia_placeholder" else as_dict(r)
                 for r in gaps.run_gaps(trimmed)]
@@ -985,6 +1023,9 @@ def checks(
     if compare_path is not None and is_mjcf(path) != is_mjcf(compare_path) and not gaps.mjcf_missing_meshes(path) and not gaps.mjcf_missing_meshes(compare_path):
         rows = [gaps.compiled_compare_row(row, path, compare_path) if row["id"] == "urdf_vs_mjcf" else row for row in rows]
     extra_rows = extra.checks_extra(path, mesh_diagonals=extra_mesh_diagonals, mesh_boxes=extra_mesh_boxes)
+    if any(row["id"] == "inertia_too_large" and row["status"] == "fail" for row in extra_rows):
+        frames = inertia_frames(path)
+        extra_rows = [exempt_frames_too_large(row, frames, "mjcf" if is_mjcf(path) else "urdf") for row in extra_rows]
     gap_rows = gaps.checks_gaps(path, mesh_diagonals=extra_mesh_diagonals, mesh_boxes=extra_mesh_boxes)
     if stated:
         extra_rows, gap_rows = stated[1], stated[2]
