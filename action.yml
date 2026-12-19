@@ -233,6 +233,7 @@ runs:
       env:
         RC_TRAINING: ${{ inputs.training }}
         RC_TRAINING_PACKAGES: ${{ inputs.training-packages }}
+        RC_TRAINING_FAIL_ON: ${{ inputs.training-fail-on }}
         RC_WORKDIR: ${{ inputs.working-directory }}
         RC_MARKDOWN: ${{ steps.check.outputs.markdown }}
       run: |
@@ -261,6 +262,12 @@ runs:
             if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then cat "$out/training_$i.md" >> "$GITHUB_STEP_SUMMARY"; fi
             if [ "$code" -ge 2 ]; then worst=2; elif [ "$code" -eq 1 ] && [ "$worst" -eq 0 ]; then worst=1; fi
           done <<< "${RC_TRAINING:-}"
+        fi
+        # The headline above was written before this step: say under it when the training setup is what blocks.
+        if [ "$worst" = "1" ]; then
+          note="**The training setup differs from its robot file**, see the end of this comment."
+          if [ "${RC_TRAINING_FAIL_ON:-warn}" = "warn" ]; then note="$note This blocks the check."; fi
+          awk -v note="$note" '{ print } !done && /^## RoboCAD model check/ { print ""; print note; done = 1 }' "$summary" > "$summary.tmp" && mv "$summary.tmp" "$summary"
         fi
         echo "training-exit-code=$worst" >> "$GITHUB_OUTPUT"
         exit 0

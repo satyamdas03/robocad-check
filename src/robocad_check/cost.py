@@ -303,7 +303,7 @@ def _limits_zero_range(m: dict, fmt: str) -> str | None:
 
 
 def _inertia_placeholder(m: dict, fmt: str) -> str | None:
-    impossible = [i for i in m.get("round_placeholder", []) if isinstance(i.get("times_below"), (int, float))]
+    impossible = [i for i in [*m.get("round_placeholder", []), *m.get("below_floor", [])] if isinstance(i.get("times_below"), (int, float))]
     if impossible:
         worst = max(impossible, key=lambda i: i["times_below"])
         return (f"Worst: {worst['link']}'s inertia is {_n(worst['times_below'])} times below what even a solid "

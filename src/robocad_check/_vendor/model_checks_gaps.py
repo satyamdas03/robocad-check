@@ -13,7 +13,10 @@ Shipped (``ORDER``):
   above 1 g that names a visual mesh and whose tensor is a round placeholder: products zero, the
   three diagonal terms equal, and that value a power of ten no larger than 1e-2. A (b) tensor below
   what any body of that mass can have (``inertia_floor``: trace under a solid osmium ball's) is ``fail``,
-  not ``warn`` (0.1.17, 15 Dec 2026: HEBI's rigid-body default 0.001 on 5 to 30 kg bodies).
+  not ``warn`` (0.1.17, 15 Dec 2026: HEBI's rigid-body default 0.001 on 5 to 30 kg bodies). (c) (0.1.26)
+  any other tensor below that floor, on a link above 1 g: ``fail`` when a joint moves the link and the
+  trace is at least ``FLOOR_FAIL`` times under the floor (an ankle link in one case, 34 of 1,659 public URDFs
+  have one), else ``warn``.
 * ``name_chars``          - a link or joint name holding a quote mark, ``<``, ``>``, ``&``, a backtick, a
   control character, or leading / trailing spaces: usually an XML escape that went wrong (0.1.17,
   HEBI arm kits ``J2A_shoulder1&quot;``). A space inside a name is left alone (MuJoCo reads it).
@@ -69,6 +72,7 @@ RANGE_TOL = 1e-9  # rad for revolute, m for prismatic
 ROUND_MAX = 1e-2  # largest round placeholder value, kg m^2
 PART_MASS_MIN = 1e-3  # kg: (b) applies to links above 1 g (mass_tiny's line) that name a visual mesh
 EQUAL_REL = 1e-12  # diagonal terms equal within this, relative
+FLOOR_FAIL = 10.0  # (c): a moving link this many times under the floor fails; nearer, or welded, it warns
 DENSEST = 22590.0  # kg/m^3, osmium: the densest element, so the floor below holds for any real part
 NAME_BAD = re.compile(r"[\"'<>&`\x00-\x1f\x7f]")
 
@@ -194,6 +198,8 @@ def check_inertia_placeholder(model: RobotModel) -> CheckResult:
     examined = 0
     zero_mass: list[str] = []
     round_values: list[dict] = []
+    below: list[dict] = []
+    moved = {joint.child for joint in model.joints if joint.kind != "fixed"}
     for name, link in model.links.items():
         if not link.has_inertial:
             continue
@@ -204,20 +210,41 @@ def check_inertia_placeholder(model: RobotModel) -> CheckResult:
             if any(value != 0.0 for value in tensor):
                 zero_mass.append(name)
             continue
-        if mass <= PART_MASS_MIN or not link.meshes:
+        if mass <= PART_MASS_MIN:
             continue
-        value = _round_placeholder(link.inertia_diag, link.inertia_offdiag)
-        if value is not None:
-            floor = inertia_floor(mass)
+        floor = inertia_floor(mass)
+        value = _round_placeholder(link.inertia_diag, link.inertia_offdiag) if link.meshes else None
+        if value is None:
+            trace = sum(link.inertia_diag)
+            if all(math.isfinite(term) and term > 0.0 for term in link.inertia_diag) and trace < floor:  # zeros are inertia_pd's
+                below.append({"link": name, "mass_kg": mass, "floor_trace_kg_m2": floor, "times_below": floor / trace, "moves": name in moved})
+        else:
             item = {"link": name, "value": value}
             if 3.0 * value < floor:
                 item.update({"mass_kg": mass, "floor_trace_kg_m2": floor, "times_below": floor / (3.0 * value)})
             round_values.append(item)
     measured = {"examined": examined, "zero_mass_tensor": zero_mass, "round_placeholder": round_values}
+    if below:
+        measured["below_floor"] = below
+        threshold["below_floor"] = (f"fail: a joint moves the link and its trace is {FLOOR_FAIL:g} times or more below a solid osmium "
+                                    "ball's of the same mass; else warn")
     if examined == 0:
         return _result("inertia_placeholder", "skipped", measured, threshold, "No link states an inertial, so placeholder inertia was not checked.")
     flagged = len(zero_mass) + len(round_values)
     impossible = [item for item in round_values if "times_below" in item]
+    failing = [item for item in below if item["moves"] and item["times_below"] >= FLOOR_FAIL]
+    if below:
+        worst = sorted(below, key=lambda item: -item["times_below"])[:5]
+        listed = ", ".join(f"{item['link']} ({item['mass_kg']:g} kg, {item['times_below']:.3g}x too small)" for item in worst)
+        more = f" and {len(below) - 5} more" if len(below) > 5 else ""
+        text = (f"{len(below)} link(s) state an inertia smaller than any body of that mass can have, even a solid ball of the densest "
+                f"metal: {listed}{more}. Recompute it from the CAD solid.")
+        if impossible:
+            text += f" {len(impossible)} round placeholder(s) too: {', '.join(item['link'] for item in impossible)}."
+        if flagged > len(impossible):
+            text += (f" {flagged - len(impossible)} more link(s) carry a placeholder inertia: a tensor on a link with no mass, or one round "
+                     "value on every axis.")
+        return _result("inertia_placeholder", "fail" if failing or impossible else "warn", measured, threshold, text)
     if impossible:
         listed = ", ".join(f"{item['link']} ({item['mass_kg']:g} kg, {item['times_below']:.3g}x too small)" for item in impossible)
         return _result(

@@ -239,6 +239,49 @@ def carrying_bodies(model: tier1.RobotModel, structure: dict, names: list[str]) 
     return [name for name in names if name not in welded and joined_mass(name) > 0.0]
 
 
+CARRIED_URDF_NOTE = ("Exempt, massless but carrying links with mass on fixed joints, which MuJoCo, Gazebo and Isaac Lab merge into it "
+                     "(a loader told to keep fixed joints apart does not)")
+
+
+def carry_fixed_mass(row: dict, model: tier1.RobotModel) -> dict:
+    """URDF ``mass_nonpositive`` without the massless links a joint moves whose fixed children carry the
+    mass (0.1.26: a wrist link at 0 kg with a 55 g flange fixed to it). The moving body has mass once the fixed
+    joints are merged. A massless link with nothing heavy fixed to it still fails, and so does a welded
+    link that names a mesh. The site mirror is ``carryFixedMass`` in ``RoboCAD-web/src/checks/v2.ts``."""
+    bad = row.get("measured", {}).get("nonpositive") or []
+    if row.get("id") != "mass_nonpositive" or row.get("status") != "fail" or not bad:
+        return row
+    fixed: dict[str, list[str]] = {}
+    moved = set()
+    for joint in model.joints:
+        if joint.kind == "fixed":
+            fixed.setdefault(joint.parent, []).append(joint.child)
+        else:
+            moved.add(joint.child)
+
+    def carries(name: str) -> bool:
+        seen, stack = {name}, list(fixed.get(name, []))
+        while stack:
+            child = stack.pop()
+            if child in seen:
+                continue
+            seen.add(child)
+            link = model.links.get(child)
+            if link is not None and link.mass_kg > 0.0:
+                return True
+            stack.extend(fixed.get(child, []))
+        return False
+
+    carried = [name for name in bad if name in moved and model.links[name].mass_kg == 0.0 and carries(name)]
+    if not carried:
+        return row
+    left = [name for name in bad if name not in carried]
+    measured = {**row["measured"], "nonpositive": left, "exempt_carried": carried, "tier1_status": row["status"]}
+    explanation = f"{len(left)} link(s) with mass <= 0 that can move." if left else "Every moving body has a positive mass."
+    return {**row, "status": "fail" if left else "pass", "measured": measured,
+            "explanation": f"{explanation} {CARRIED_URDF_NOTE}: {', '.join(carried)}."}
+
+
 def welded_frames(model: tier1.RobotModel, welded: list[str] | set[str]) -> list[str]:
     """Welded links that are markers: 0 <= mass <= FRAME_MASS_MAX and every tensor term within
     FRAME_TENSOR_MAX. ``welded`` is the URDF children of fixed joints, or MuJoCo's welded bodies."""
@@ -531,7 +574,7 @@ def correct_rows(rows: list[dict], path: str | Path) -> list[dict]:
         if model.parse_error:
             return rows
         frames = welded_frames(model, urdf_welded(model))
-        rows = [word_mass_nonpositive(row, model) for row in rows]
+        rows = [word_mass_nonpositive(carry_fixed_mass(row, model), model) for row in rows]
         if any(row["id"] == "effort_velocity" and row["status"] == "warn" for row in rows):
             mimic = urdf_mimic(path)
             rows = [exempt_mimic_effort(row, mimic) for row in rows]
@@ -753,7 +796,7 @@ def _compiled_keyframes_outside(path: str | Path) -> list[dict] | None:
             continue
         bad = []
         for j in range(model.njnt):
-            if model.jnt_type[j] not in (mujoco.mjtJoint.mjJNT_HINGE, mujoco.mjtJoint.mjJNT_SLIDE) or not model.jnt_limited[j]:
+            if int(model.jnt_type[j]) not in (int(mujoco.mjtJoint.mjJNT_HINGE), int(mujoco.mjtJoint.mjJNT_SLIDE)) or not model.jnt_limited[j]:
                 continue
             value = float(qpos[model.jnt_qposadr[j]])
             lower, upper = (float(v) for v in model.jnt_range[j])

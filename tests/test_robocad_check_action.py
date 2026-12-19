@@ -421,6 +421,8 @@ def test_training_line_runs_limits_adds_it_to_the_comment_and_fails_the_job(work
     comment = Path(out["markdown"]).read_text(encoding="utf-8")
     assert comment.startswith("<!-- robocad-check -->")
     assert "Training setup" in comment and "Could cost: a bad hardware session." in comment
+    # 0.1.26: the headline is written before this step, so the line under the title says what blocks
+    assert comment.index("## RoboCAD model check") < comment.index("This blocks the check.") < comment.index("file(s) checked")
     final = _run_step("Pass or fail", {**env, "RC_CODE": out["exit-code"], "RC_TRAINING_CODE": out["training-exit-code"]}, workspace["cwd"])
     assert final.returncode == 1 and "training setup" in final.stdout
 
@@ -431,6 +433,8 @@ def test_training_mismatch_reported_but_not_blocking_with_training_fail_on_never
     _run_step("Check robot models", env, workspace["cwd"])
     _run_step("Check training setup", env, workspace["cwd"])
     out = _outputs(workspace["outputs"])
+    comment = Path(out["markdown"]).read_text(encoding="utf-8")
+    assert "training setup differs from its robot file" in comment and "blocks the check" not in comment
     final = _run_step("Pass or fail", {**env, "RC_CODE": "0", "RC_TRAINING_CODE": out["training-exit-code"]}, workspace["cwd"])
     assert final.returncode == 0
 
@@ -440,7 +444,9 @@ def test_training_that_agrees_passes_and_no_training_input_does_nothing(workspac
     env = _training_workspace(workspace, 'torque_limits = {"knee": 45.0}\n')
     _run_step("Check robot models", env, workspace["cwd"])
     _run_step("Check training setup", env, workspace["cwd"])
-    assert _outputs(workspace["outputs"])["training-exit-code"] == "0"
+    out = _outputs(workspace["outputs"])
+    assert out["training-exit-code"] == "0"
+    assert "differs from its robot file" not in Path(out["markdown"]).read_text(encoding="utf-8")
     workspace["outputs"].write_text("", encoding="utf-8")
     result = _run_step("Check training setup", {**env, "RC_TRAINING": ""}, workspace["cwd"])
     assert result.returncode == 0 and _outputs(workspace["outputs"])["training-exit-code"] == "0"

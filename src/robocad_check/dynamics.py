@@ -22,6 +22,10 @@ as go1/go2 home calves 18 mm that throw nothing); servo_chatter info on 15 (14 M
 """
 from __future__ import annotations
 
+import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 DEPTH = 0.010  # m: a contact deeper than this at the start pose
@@ -61,7 +65,8 @@ def _servos(m, mujoco) -> list[tuple[int, int]]:
         if kp <= 0 or abs(float(m.actuator_biasprm[a, 1]) + kp) > 1e-9 * max(1.0, kp):
             continue
         j = int(m.actuator_trnid[a, 0])
-        if m.jnt_type[j] in (mujoco.mjtJoint.mjJNT_HINGE, mujoco.mjtJoint.mjJNT_SLIDE):
+        # int(): on Linux a MuJoCo enum does not equal a numpy integer, so a bare `in` is always False there
+        if int(m.jnt_type[j]) in (int(mujoco.mjtJoint.mjJNT_HINGE), int(mujoco.mjtJoint.mjJNT_SLIDE)):
             out.append((a, j))
     return out
 
@@ -214,7 +219,37 @@ def chatter_row(m, mujoco) -> dict:
                 "damping settles it. Shown, not counted.", measured, CHATTER_RULE)
 
 
+WORKER = ("import sys, os; sys.path[:] = sys.argv[2].split(os.pathsep); import json; from robocad_check import dynamics; "
+          "print('\\n' + dynamics.MARK + json.dumps(dynamics.simulate(sys.argv[1])))")
+MARK = "robocad-check-rows:"
+WORKER_TIMEOUT = 300  # s
+
+
+def worker_command(path: str | Path) -> list[str]:
+    """The child Python that runs ``simulate``, with this process's import path (not the current folder's)."""
+    return [sys.executable, "-c", WORKER, str(path), os.pathsep.join(entry for entry in sys.path if entry)]
+
+
 def rows(path: str | Path) -> list[dict]:
+    """``simulate`` in a child process: some models make MuJoCo end the whole process (a stack overflow
+    in ``mj_forward``, 0.1.26), which no ``except`` catches and which lost the report of every other file."""
+    if not sys.executable:
+        return simulate(path)
+    try:
+        done = subprocess.run(worker_command(path), capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              timeout=WORKER_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return skipped_rows(f"the simulation did not finish in {WORKER_TIMEOUT} s.")
+    except OSError:  # no second process here
+        return simulate(path)
+    for line in reversed(done.stdout.splitlines()):
+        if line.startswith(MARK):
+            return json.loads(line[len(MARK):])
+    return skipped_rows(f"MuJoCo stopped the process while simulating this file (exit code {done.returncode}). "
+                        "The other rows are not affected.")
+
+
+def simulate(path: str | Path) -> list[dict]:
     """Both rows for the MJCF at ``path``; skipped when MuJoCo is missing or the file does not compile."""
     try:
         import mujoco
