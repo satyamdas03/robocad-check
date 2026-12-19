@@ -44,6 +44,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -276,6 +277,85 @@ def exempt_frames_too_large(row: dict, frames: list[str], fmt: str) -> dict:
         status, text = "skipped", "No link had both a positive mass and a known size, so the inertia bound was not checked."
     note = (FRAME_NOTE_MJCF if fmt == "mjcf" else FRAME_NOTE_URDF).format(names=", ".join(out_names))
     return {**row, "status": status, "measured": measured, "explanation": f"{text} {note}"}
+
+
+# --- deliberate inertia scale in a xacro (0.1.25, 19 Dec 2026) --------------------------------------
+# A xacro may multiply every inertia by a property set for one simulator (a quadruped's Gazebo copy uses
+# sim_inertia_scale = 100 under use_gazebo_hardware, 1 on the robot). Expanded with its defaults, the x100
+# tensors break the m x d^2 bound on every link; that is tuning, not a mistake. The rule: a property that
+# multiplies the inertia of at least half the <inertia> tags (two or more), defined as a plain number and
+# never used in a <mass>, is set to 1 and the file expanded again; when every link the row flagged then
+# fits, the row passes and names the property. A scale of 1 in the default expansion changes nothing, so a
+# real oversized tensor still fails.
+
+_INERTIA_TAG = re.compile(r"<inertia\b[^>]*>", re.A)
+_DIAG_ATTR = re.compile(r"\bi(?:xx|yy|zz)\s*=\s*\"\$\{([^}\"]*)\}\"", re.A)
+_TIMES_NAME = re.compile(r"(?:\*\s*([A-Za-z_]\w*))|(?:([A-Za-z_]\w*)\s*\*)", re.A)
+_MASS_TAG = re.compile(r"<mass\b[^>]*>", re.A)
+_PROPERTY_DEF = r"(<xacro:property\s+name\s*=\s*\"{name}\"\s+value\s*=\s*\")([^\"]*)(\")"
+_NUMBER = re.compile(r"^\s*[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?\s*$", re.A)
+
+
+def _by_value(text: str) -> tuple[float, str]:
+    return float(text), text
+
+
+def inertia_scale_properties(texts: dict[str, str]) -> dict[str, list[str]]:
+    """{property: the values it is defined with} for the xacro properties that scale inertias on purpose:
+    each multiplies a diagonal inertia term in two or more <inertia> tags, is defined only as plain numbers
+    with at least two different values (a switch, e.g. 100 for one simulator and 1 otherwise), and never
+    appears in a <mass>; together they reach at least half of the <inertia> tags. Empty otherwise."""
+    tags: list[set[str]] = []
+    for text in texts.values():
+        for tag in _INERTIA_TAG.findall(text):
+            names: set[str] = set()
+            for expression in _DIAG_ATTR.findall(tag):
+                for a, b in _TIMES_NAME.findall(expression):
+                    names.add(a or b)
+            tags.append(names)
+    if len(tags) < 2:
+        return {}
+    masses = [tag for text in texts.values() for tag in _MASS_TAG.findall(text)]
+    found: dict[str, list[str]] = {}
+    for name in sorted({n for names in tags for n in names}):
+        if sum(name in names for names in tags) < 2:
+            continue
+        pattern = re.compile(_PROPERTY_DEF.format(name=re.escape(name)), re.A)
+        values = [m.group(2).strip() for text in texts.values() for m in pattern.finditer(text)]
+        if not values or not all(_NUMBER.match(v) for v in values) or len({float(v) for v in values}) < 2:
+            continue
+        if any(re.search(rf"\b{re.escape(name)}\b", tag, re.A) for tag in masses):
+            continue
+        found[name] = values
+    reached = sum(bool(names & set(found)) for names in tags)
+    return found if found and 2 * reached >= len(tags) else {}
+
+
+def force_properties(text: str, names: list[str], value: str = "1") -> str:
+    """``text`` with every plain definition of each xacro property in ``names`` set to ``value``."""
+    for name in names:
+        text = re.compile(_PROPERTY_DEF.format(name=re.escape(name)), re.A).sub(lambda m: m.group(1) + value + m.group(3), text)
+    return text
+
+
+def deliberate_scale_row(row: dict, rerun: dict | None, scales: dict[str, list[str]]) -> dict:
+    """``inertia_too_large`` passed, naming the scale properties, when every link it flagged fits in
+    ``rerun`` (the row for the expansion with each property set to 1); otherwise ``row`` unchanged."""
+    if row.get("id") != "inertia_too_large" or row.get("status") != "fail" or not rerun or not scales:
+        return row
+    flagged = sorted({item["link"] for item in (row.get("measured") or {}).get("too_large") or [] if item.get("link")})
+    still = {item.get("link") for item in (rerun.get("measured") or {}).get("too_large") or []}
+    if not flagged or still & set(flagged):
+        return row
+    measured = dict(row["measured"])
+    measured["deliberate_scale"] = {"properties": {name: sorted(set(v), key=_by_value) for name, v in sorted(scales.items())},
+                                    "links": flagged}
+    measured["too_large"] = []
+    shown = "; ".join(f"{name} = {' or '.join(sorted(set(v), key=_by_value))}" for name, v in sorted(scales.items()))
+    text = (f"Every examined link's inertia fits its size and mass with the inertia scale set to 1: the file "
+            f"multiplies its inertias on purpose ({shown}), a scale chosen for one simulator, so the "
+            f"{len(flagged)} link(s) it pushes past the bound are not judged as a mistake.")
+    return {**row, "status": "pass", "measured": measured, "explanation": text}
 
 
 def inertia_frames(path: str | Path) -> list[str]:

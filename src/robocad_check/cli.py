@@ -65,6 +65,12 @@ def build_parser() -> argparse.ArgumentParser:
              "row comparing each URDF / MJCF's per-joint effort and velocity limits with it (see 'robocad-check limits')",
     )
     parser.add_argument(
+        "--cad", action="store_true",
+        help="CAD export check: add rows for a URDF (or xacro) straight out of a CAD exporter, before anyone "
+             "simulates: joints left at the exporter's zero limits (a question, never a fail), centres of mass "
+             "written in the root link's frame, and mesh paths into folders the repository does not have",
+    )
+    parser.add_argument(
         "--entry", default=None, metavar="PATH",
         help="the training script (inside --root): tag each file and its xml_strict / config_limits rows as on the "
              "training path or not reached; Python is read, never run",
@@ -603,7 +609,7 @@ def main(argv: list[str] | None = None) -> int:
         except trainpath.UsageError as exc:
             print(f"robocad-check: {exc}", file=sys.stderr)
             return 2
-    every = [r for r in (core.check_file(p, root, mesh_roots, compare=compare, limits_configs=limits_configs) for p in candidates) if r is not None]
+    every = [r for r in (core.check_file(p, root, mesh_roots, compare=compare, limits_configs=limits_configs, cad=args.cad) for p in candidates) if r is not None]
     core.sibling_rows(every)
     if walk is not None:
         for item in every:

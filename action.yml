@@ -46,6 +46,10 @@ inputs:
     description: "'true' installs usd-core so USD files (.usd, .usda, .usdc, .usdz) are checked. Without it they are skipped."
     required: false
     default: "false"
+  cad:
+    description: "'true' adds the CAD export check to every URDF and xacro file (robocad-check --cad): joints left at an exporter's default limits, centres of mass written in the base frame, mesh folders that are not in the repository."
+    required: false
+    default: "false"
   comment:
     description: "'true' posts or updates one pull request comment with the summary. Needs pull-requests: write."
     required: false
@@ -168,6 +172,7 @@ runs:
         RC_PR_BASE: ${{ github.event.pull_request.base.sha }}
         RC_PUSH_BEFORE: ${{ github.event.before }}
         RC_TRAINING: ${{ inputs.training }}
+        RC_CAD: ${{ inputs.cad }}
       run: |
         set -uo pipefail
         out="${RUNNER_TEMP:-/tmp}/robocad-check"
@@ -179,6 +184,7 @@ runs:
         prefix="${workdir#./}"
         if [ -n "$prefix" ] && [ "$prefix" != "." ]; then args+=(--sarif-uri-prefix "$prefix"); fi
         if [ -n "$RC_BASELINE" ]; then args+=(--baseline "$RC_BASELINE"); fi
+        if [ "${RC_CAD:-false}" = "true" ]; then args+=(--cad); fi
         while IFS= read -r line; do [ -n "$line" ] && args+=(--mesh-root "$line"); done <<< "$RC_MESH_ROOTS"
         while IFS= read -r line; do [ -n "$line" ] && args+=(--exclude "$line"); done <<< "$RC_EXCLUDE"
         base=""

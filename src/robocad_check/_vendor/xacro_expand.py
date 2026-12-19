@@ -83,6 +83,7 @@ class Expanded:
     notes: list[str] = field(default_factory=list)  # defaults used, blocks no check reads
     packages: dict[str, str] = field(default_factory=dict)  # package a $(find) resolved -> folder in the drop
     root: Path | None = None  # the drop folder, for files on disk
+    sources: list[str] = field(default_factory=list)  # the drop keys read: the entry, then each include
 
 
 # ================================================================================================
@@ -2426,6 +2427,7 @@ class _Expansion:
         self.used: dict[str, str] = {}
         self.args_used: set[str] = set()
         self.texts: list[str] = []
+        self.read_keys: list[str] = []
         self.stop: str | None = None
         self.runaway = False
         self.includes = 0
@@ -2511,6 +2513,7 @@ class _Expansion:
             self.halt(f"{key} is over 2 MB, which no xacro include needs.")
         body = _text(data)
         self.texts.append(body)
+        self.read_keys.append(key)
         return body
 
     def tick(self):
@@ -2889,6 +2892,7 @@ def expand_files(files, entry: str, *, packages: dict[str, str] | None = None) -
         raise XacroRefused(f"{_base_of(entry)} is not well-formed XML.")
     run = _Expansion(files, entry, packages)
     run.texts.append(source)
+    run.read_keys.append(entry)
     limit = sys.getrecursionlimit()
     sys.setrecursionlimit(max(limit, 20_000))
     try:
@@ -2943,7 +2947,8 @@ def expand_files(files, entry: str, *, packages: dict[str, str] | None = None) -
         notes.append(f"{count('gazebo')} <gazebo> block(s): simulator settings, not checked")
     if count("transmission"):
         notes.append(f"{count('transmission')} <transmission> block(s): not checked")
-    return Expanded(urdf=urdf, notes=notes, packages=dict(run.used), root=getattr(files, "root", None))
+    return Expanded(urdf=urdf, notes=notes, packages=dict(run.used), root=getattr(files, "root", None),
+                    sources=list(dict.fromkeys(run.read_keys)))
 
 
 # ================================================================================================

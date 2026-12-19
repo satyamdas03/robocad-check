@@ -472,3 +472,28 @@ def test_a_training_repo_with_no_model_file_of_its_own_is_not_an_error(workspace
     comment = Path(out["markdown"]).read_text(encoding="utf-8")
     assert comment.startswith("<!-- robocad-check -->") and "No robot model files in this repository" in comment
     assert "Training setup" in comment and out["training-exit-code"] == "1"
+
+
+# 20 Dec 2026 (0.1.25): the Action's cad input adds the CAD export check (robocad-check --cad).
+CAD_ROWS = {"export_limits", "com_frame", "mesh_folder"}
+
+
+def _rows(out: dict) -> set[str]:
+    data = json.loads(Path(out["json"]).read_text(encoding="utf-8"))
+    return {row["id"] for f in data["files"] for row in f["checks"]}
+
+
+@needs_bash
+@pytest.mark.parametrize("cad, expected", [("true", CAD_ROWS), ("false", set()), (None, set())])
+def test_cad_input_adds_the_cad_export_rows(workspace, cad, expected):
+    env = {**workspace["env"], "RC_CHANGED_ONLY": "false", "RC_FAIL_ON": "never", "RC_PATHS": "clean_bot"}
+    if cad is not None:
+        env["RC_CAD"] = cad
+    result = _run_step("Check robot models", env, workspace["cwd"])
+    assert result.returncode == 0, result.stderr
+    assert _rows(_outputs(workspace["outputs"])) & CAD_ROWS == expected
+
+
+def test_cad_is_off_by_default():
+    assert action()["inputs"]["cad"]["default"] == "false"
+    assert step("Check robot models")["env"]["RC_CAD"] == "${{ inputs.cad }}"

@@ -48,6 +48,7 @@ class FileReport:
     note: str = ""
     rows: list[dict] = field(default_factory=list)
     training_path: str = ""  # set with --entry: trainpath's tag for this file
+    model_text: str = field(default="", repr=False, compare=False)  # an expanded xacro's URDF, for --cad; not reported
 
     def count(self, status: str) -> int:
         return sum(1 for row in self.rows if row.get("status") == status)
@@ -238,7 +239,7 @@ def _attach_lines(rows: list[dict], text: str, fmt: str) -> list[dict]:
 
 
 def check_file(path: Path, root: Path, mesh_roots: list[Path], *, compare: Path | None = None,
-               limits_configs: list[Path] | None = None) -> FileReport | None:
+               limits_configs: list[Path] | None = None, cad: bool = False) -> FileReport | None:
     """One file's report, or None for a file that is not a robot model (ignored, not counted).
     ``compare``: the same robot in the other format (the CLI's --compare), for the pair rows.
     ``limits_configs``: training configs (the CLI's --limits-config) for the ``config_limits`` row."""
@@ -246,11 +247,21 @@ def check_file(path: Path, root: Path, mesh_roots: list[Path], *, compare: Path 
     refused = report is not None and any(row.get("id") == "mesh_path_unsafe" for row in report.rows)
     if report is not None and limits_configs and report.status == "checked" and report.format in ("urdf", "mjcf") and not refused:
         report.rows.append(_limits_row(path, root, limits_configs, report.format))
+    if report is not None and cad and report.status == "checked" and report.format in ("urdf", "xacro") and not refused:
+        report.rows.extend(_cad_rows(path, root, report))
     if report is not None and report.status == "checked":
         from robocad_check import cost
 
         cost.attach(report.rows, report.format)
     return report
+
+
+def _cad_rows(path: Path, root: Path, report: FileReport) -> list[dict]:
+    """--cad (0.1.25): export_limits, com_frame and mesh_folder. An expanded xacro is read as its URDF."""
+    rows = engine.cad().cad_rows(path, root, report.model_text or None)
+    with xmlstrict.lenient_reading():
+        source = path.read_text(encoding="utf-8", errors="replace")
+    return _attach_lines(_scrub(rows, root), source, "urdf")
 
 
 def _limits_row(path: Path, root: Path, configs: list[Path], fmt: str) -> dict:
@@ -860,6 +871,63 @@ def xacro_reason(reason: str) -> str:
 XACRO_NOTE = "Expanded from xacro in Python, as the website expands it."
 
 
+class _OverlayDrop:
+    """A xacro drop with some files' text replaced (the deliberate-scale re-expansion)."""
+
+    def __init__(self, drop, replaced: dict[str, bytes]):
+        self._drop, self._replaced = drop, replaced
+        self.root = getattr(drop, "root", None)
+
+    def keys(self) -> list[str]:
+        return self._drop.keys()
+
+    def has(self, key: str) -> bool:
+        return self._drop.has(key)
+
+    def read(self, key: str) -> bytes:
+        return self._replaced[key] if key in self._replaced else self._drop.read(key)
+
+
+_SCALE_FILES_MAX = 400
+
+
+def _deliberate_scale(v2, xe, drop, shown: str, path: Path, rows: list[dict], info, sources: list[str]) -> list[dict]:
+    """0.1.25: an inertia_too_large fail caused by a xacro property that scales the inertias on purpose (a
+    simulator switch, e.g. 100 for Gazebo and 1 on the robot) passes and names it, when every flagged link
+    fits with the property set to 1 (``model_checks_v2.inertia_scale_properties``)."""
+    row = next((r for r in rows if r.get("id") == "inertia_too_large" and r.get("status") == "fail"), None)
+    if row is None or not hasattr(v2, "inertia_scale_properties"):
+        return rows
+    texts: dict[str, str] = {}
+    for name in sources or [shown]:  # only the files this expansion read
+        if len(texts) >= _SCALE_FILES_MAX:
+            break
+        if drop.has(name):
+            try:
+                text = drop.read(name).decode("utf-8", errors="replace")
+            except Exception:
+                continue
+            texts[name] = text
+    scales = v2.inertia_scale_properties(texts)
+    if not scales:
+        return rows
+    replaced = {}
+    for name, text in texts.items():
+        forced = v2.force_properties(text, list(scales))
+        if forced != text:
+            replaced[name] = forced.encode("utf-8")
+    try:
+        again = xe.expand_files(_OverlayDrop(drop, replaced), shown)
+        rerun = v2.checks_expanded(path, again.urdf, available_meshes=set(info.resolved),
+                                   mesh_diagonals=info.tier1_diagonals or None, mesh_boxes=info.com_boxes or None,
+                                   extra_mesh_diagonals=info.extra_diagonals or None,
+                                   extra_mesh_boxes=info.extra_boxes or None)
+    except Exception:
+        return rows
+    redo = next((r for r in rerun if r.get("id") == "inertia_too_large"), None)
+    return [v2.deliberate_scale_row(r, redo, scales) if r is row else r for r in rows]
+
+
 def _check_xacro(path: Path, root: Path, mesh_roots: list[Path], shown: str, compare: Path | None = None) -> FileReport:
     if path.name.lower().endswith(".srdf.xacro"):
         return FileReport(shown, "xacro", "skipped", "SRDF (MoveIt's semantic description): it states no links or joints of its own, so nothing here checks it.")
@@ -908,13 +976,15 @@ def _check_xacro(path: Path, root: Path, mesh_roots: list[Path], shown: str, com
             compare_path=compare,
         )
         rows = meshes.com_collision_row(rows, info)
+        rows = _deliberate_scale(v2, xe, drop, shown, path, rows, info, getattr(expanded, "sources", []))
         if info.rejected:
             rows.append(unsafe_row(info.rejected))
     except Exception as exc:
         return FileReport(shown, "xacro", "error", f"checks crashed: {type(exc).__name__}: {exc}")
     source = path.read_text(encoding="utf-8", errors="replace")
     note = _join(note, lfs_note(info.resolved.values(), root))
-    return FileReport(shown, "xacro", "checked", note, _attach_lines(_skip_when_unparsed(_scrub(rows, root)), source, "urdf"))
+    return FileReport(shown, "xacro", "checked", note, _attach_lines(_skip_when_unparsed(_scrub(rows, root)), source, "urdf"),
+                      model_text=expanded.urdf)
 
 
 USD_INSTALL_HINT = "USD needs the usd-core package: pip install 'robocad-check[usd]'."

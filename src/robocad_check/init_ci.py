@@ -49,7 +49,7 @@ jobs:
           fail-on: {fail_on}   # lowest row status that fails the check: fail, warn or never
           comment: "true"
           usd: "{usd}"
-{baseline}{training}"""
+{cad}{baseline}{training}"""
 
 
 def github_slug(remote: str) -> str | None:
@@ -73,7 +73,7 @@ def badge(slug: str | None) -> str:
 
 
 def workflow_text(fail_on: str = "fail", usd: bool = True, baseline: bool = False,
-                  training: list[str] | None = None, packages: list[str] | None = None) -> str:
+                  training: list[str] | None = None, packages: list[str] | None = None, cad: bool = False) -> str:
     """The workflow. With training lines it also checks each training setup against its robot file, and runs
     on every change (no paths filter), since a pull request may touch only a training config."""
     extra = f"          baseline: {BASELINE}   # findings recorded here are reported but do not fail\n" if baseline else ""
@@ -90,7 +90,8 @@ def workflow_text(fail_on: str = "fail", usd: bool = True, baseline: bool = Fals
         text = text.replace("# and their meshes, and posts one summary comment on the pull request. Docs:",
                             "# and their meshes, and each training setup below against its robot file on every change, and\n"
                             "# posts one summary comment on the pull request. Docs:", 1)
-    return text.format(paths=paths, fail_on=fail_on, usd="true" if usd else "false", baseline=extra, training=train)
+    return text.format(paths=paths, fail_on=fail_on, usd="true" if usd else "false", baseline=extra, training=train,
+                       cad='          cad: "true"   # CAD export check on URDF and xacro files\n' if cad else "")
 
 
 def main(argv: list[str], run_check) -> int:
@@ -104,6 +105,7 @@ def main(argv: list[str], run_check) -> int:
     parser.add_argument("--baseline", action="store_true",
                         help=f"record today's findings in {BASELINE} so only new findings fail")
     parser.add_argument("--no-usd", action="store_true", help="do not check USD files (skips installing usd-core in CI)")
+    parser.add_argument("--cad", action="store_true", help="also run the CAD export check on URDF and xacro files (robocad-check --cad)")
     parser.add_argument("--force", action="store_true", help="overwrite an existing workflow or baseline file")
     parser.add_argument("--training", action="append", default=[], metavar='"MODEL CONFIG..."',
                         help="also check a training setup against its robot file on every change (as robocad-check limits "
@@ -122,14 +124,15 @@ def main(argv: list[str], run_check) -> int:
               file=__import__("sys").stderr)
         return 2
     if args.baseline:
-        code = run_check(["--root", str(root), "--write-baseline", str(base), "--fail-on", "never", "-q"])
+        code = run_check(["--root", str(root), "--write-baseline", str(base), "--fail-on", "never", "-q"]
+                         + (["--cad"] if args.cad else []))
         if code == 2 or not base.is_file():
             print("robocad-check init-ci: could not write the baseline (a file could not be checked); nothing else written.",
                   file=__import__("sys").stderr)
             return 2
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(workflow_text(args.fail_on, not args.no_usd, args.baseline,
-                                           [t.strip() for t in args.training if t.strip()], args.training_package), encoding="utf-8", newline="\n")
+                                           [t.strip() for t in args.training if t.strip()], args.training_package, args.cad), encoding="utf-8", newline="\n")
 
     slug = github_slug(_origin(root) or "")
     lines = [f"Wrote {WORKFLOW.as_posix()}" + (f" and {BASELINE}" if args.baseline else "") + ".",

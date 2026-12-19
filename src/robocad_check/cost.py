@@ -148,6 +148,36 @@ def _range_units(m: dict, fmt: str) -> str | None:
             "so the robot trains and is judged with joints that barely move.")
 
 
+def _export_limits(m: dict, fmt: str) -> str | None:
+    zero = [j for j in m.get("all_zero", []) if isinstance(j, str)]
+    if zero:
+        return (f"{zero[0]} cannot move as written (range 0 to 0), so a simulation or controller built on this file "
+                "starts with a robot that does not move, or one with no torque or speed limit at all.")
+    slow = [j for j in m.get("velocity_zero", []) if isinstance(j, str)]
+    if slow:
+        return (f"A ros2_control setup that enforces limits holds {slow[0]} still, while MoveIt plans it at any speed: "
+                "the same file behaves two ways.")
+    return None
+
+
+def _com_frame(m: dict, fmt: str) -> str | None:
+    links = [i for i in m.get("links", []) if isinstance(i, dict) and "outside_m" in i]
+    worst = _worst(links, "outside_m")
+    if not worst:
+        return None
+    return (f"The simulator puts {worst['link']}'s mass {_n(worst['outside_m'])} m from where the part is, so the "
+            "robot's balance, joint loads and any controller tuned on it are wrong.")
+
+
+def _mesh_folder(m: dict, fmt: str) -> str | None:
+    missing = [i for i in m.get("missing", []) if isinstance(i, dict) and i.get("folder")]
+    if not missing:
+        return None
+    files = sum(int(i.get("files", 0)) for i in missing)
+    return (f"{files} mesh file(s) do not load from this repository, so the robot has no visual or collision shape "
+            "there: no contacts, and nothing to see.")
+
+
 def _mesh_scale(m: dict, fmt: str) -> str | None:
     worst = _worst(m.get("suspects", []), "diagonal_m")
     if not worst:
@@ -395,6 +425,9 @@ COSTS: dict[str, Callable[[dict, str], str | None]] = {
     "inertia_zeroish": _inertia_zeroish,
     "com_outside": _com_outside,
     "com_far": _com_far,
+    "export_limits": _export_limits,
+    "com_frame": _com_frame,
+    "mesh_folder": _mesh_folder,
     "range_units": _range_units,
     "mesh_scale": _mesh_scale,
     "axis_invalid": _axis_invalid,
@@ -431,11 +464,12 @@ IMPACT: dict[str, str] = {
     **{rid: WASTED for rid in (
         "parse", "mesh_missing", "mass_nonpositive", "mass_tiny", "inertia_pd", "inertia_triangle", "axis_invalid",
         "tree", "xml_strict", "mesh_path_unsafe", "inertial_missing", "collision_duplicate", "contact_at_rest",
-        "references_missing", "joint_range_zero", "limits_zero_range", "name_chars", "com_far", "range_units")},
+        "references_missing", "joint_range_zero", "limits_zero_range", "name_chars", "com_far", "range_units",
+        "export_limits", "mesh_folder")},
     **{rid: HARDWARE for rid in ("limits", "effort_velocity", "rest_outside_limits", "zero_action")},
     **{rid: CARRY for rid in (
         "inertia_units", "inertia_zeroish", "inertia_too_large", "inertia_repeated", "inertia_placeholder",
-        "com_outside", "mesh_scale", "mass_ratio", "urdf_vs_mjcf")},
+        "com_outside", "mesh_scale", "mass_ratio", "urdf_vs_mjcf", "com_frame")},
 }
 
 

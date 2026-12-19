@@ -28,6 +28,11 @@ def usd():
     return importlib.import_module("robocad_check._vendor.model_checks_usd")
 
 
+def cad():
+    """The CAD export rows (``model_checks_cad``) behind ``--cad``: export_limits, com_frame, mesh_folder."""
+    return importlib.import_module("robocad_check._vendor.model_checks_cad")
+
+
 def fixes():
     """The fixer core (``model_fixes``): sentences, corrected text and diff."""
     return importlib.import_module("robocad_check._vendor.model_fixes")
