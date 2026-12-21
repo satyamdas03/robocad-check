@@ -1566,6 +1566,7 @@ def _needs_python(contents: str) -> bool:
         re.search(r"\bif\b", bare, re.A)
         or re.search(r"\bdict\s*\(", bare, re.A)
         or re.search(r"\bload_yaml\b", bare, re.A)
+        or re.search(r"\b(?:float|int)\s*\(", bare, re.A)  # ${2.0 * float(stroke)} (0.1.27)
         or re.search(r"(?:[A-Za-z_]\w*|['\"\])])\s*\.\s*[A-Za-z_]", bare, re.A)
         or re.search(r"[\w\])'\"]\s*\[", bare, re.A)
         or re.search(r"(?:^|[^\w\])'\"\s])\s*\[", bare, re.A)  # a list literal: ${[]}, ${limits == []}
@@ -1862,7 +1863,7 @@ _PY_INT_TEXT = re.compile(r"[+-]?\d+\Z", re.A)
 
 
 def _py_number(value, kind: str, whole: str):
-    """float(x) / int(x) inside map(): a number stays a number, text is read as Python reads it."""
+    """float(x) / int(x), alone or inside map(): a number stays a number, text is read as Python reads it."""
     if _is_num(value) and not isinstance(value, bool):
         return float(value) if kind == "float" else float(math.trunc(value))
     if isinstance(value, str):
@@ -1983,6 +1984,8 @@ class _Python:
             if len(pieces) > PY_LIST_MAX:
                 raise _JSError(f'"{whole}" makes more than {PY_LIST_MAX} pieces.')
             return _PyList(pieces)
+        if fn.k == "name" and fn.id in ("float", "int") and not node.kw and len(node.args) == 1:
+            return _py_number(self.run(node.args[0], src), fn.id, whole)
         if fn.k == "name" and fn.id == "map" and not node.kw and len(node.args) == 2 and node.args[0].k == "name" and node.args[0].id in ("float", "int"):
             items = self.run(node.args[1], src)
             if not isinstance(items, _PyList):
@@ -2473,7 +2476,8 @@ class _Expansion:
         self.evaluations += 1
         if self.evaluations > MAX_EVALUATIONS or self.elapsed() > BUDGET_S:
             self.too_much()
-        return self.expressions.evaluate(text, values)
+        # Python's power sign, which the site's expression library writes ^ (0.1.27: len_x ** 2 in a box inertia)
+        return self.expressions.evaluate(re.sub(r"'[^']*'|\"[^\"]*\"|\*\*", lambda m: "^" if m[0] == "**" else m[0], text), values)
 
     def rospack(self, stem: str, *args: str):
         if stem == "arg":
@@ -2502,7 +2506,7 @@ class _Expansion:
         if key is None:
             self.halt(f"it includes {path}, which is outside what you dropped.")
         if not self.files.has(key):
-            self.halt(f"it includes {key}, which is not in what you dropped.")
+            key = self.above(key) or self.halt(f"it includes {key}, which is not in what you dropped.")
         if isinstance(self.files, DiskDrop) and not self.files.inside(key):
             self.halt(f"it includes {path}, which is outside what you dropped.")
         self.includes += 1
@@ -2515,6 +2519,20 @@ class _Expansion:
         self.texts.append(body)
         self.read_keys.append(key)
         return body
+
+    def above(self, key: str) -> str | None:
+        """An include written from a folder above the main file, as a tool run there resolves it (xacrodoc reads
+        ``xacro/utils.xacro`` in ``xacro/robot.xacro`` from the repository root): the nearest such file, else None."""
+        folder, _, _ = self.entry.rpartition("/")
+        if not folder or not key.startswith(folder + "/"):
+            return None
+        rest = key[len(folder) + 1:]
+        while folder:
+            folder, _, _ = folder.rpartition("/")
+            found = f"{folder}/{rest}" if folder else rest
+            if self.files.has(found):
+                return found
+        return None
 
     def tick(self):
         self.evaluations += 1

@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from defusedxml import ElementTree as ET
+from defusedxml.ElementTree import ParseError
 
 from robocad_check import dynamics, engine, locate, meshes, numberscan, xmlstrict
 
@@ -70,6 +71,22 @@ def _skipped_dir(path: Path, root: Path) -> bool:
     except ValueError:
         parts = path.parts
     return any(part in SKIP_DIRS for part in parts[:-1])
+
+
+def _is_file(path: Path) -> bool:
+    """``Path.is_file``, False for a path the system cannot reach (a network share that is not there raises
+    WinError 64 before Python 3.12)."""
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _is_dir(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
 
 
 def _glob(pattern: str, root: Path) -> list[Path]:
@@ -117,12 +134,12 @@ def collect(inputs: list[str], root: Path, excludes: list[str]) -> list[Path]:
     found: list[Path] = []
     for item in inputs or ["."]:
         candidate = Path(item) if Path(item).is_absolute() else root / item
-        if candidate.is_file():
+        if _is_file(candidate):
             found.append(candidate)
-        elif candidate.is_dir():
+        elif _is_dir(candidate):
             found += [p for p in _walk(candidate) if not _skipped_dir(p, root)]
         else:
-            found += [p for p in _glob(item, root) if p.is_file() and not _skipped_dir(p, root)]
+            found += [p for p in _glob(item, root) if _is_file(p) and not _skipped_dir(p, root)]
     out, seen = [], set()
     for path in sorted(found, key=lambda p: rel(p, root)):
         key = rel(path, root)
@@ -261,6 +278,8 @@ def _cad_rows(path: Path, root: Path, report: FileReport) -> list[dict]:
     rows = engine.cad().cad_rows(path, root, report.model_text or None)
     with xmlstrict.lenient_reading():
         source = path.read_text(encoding="utf-8", errors="replace")
+    if any(row.get("id") == "parse" and row.get("status") == "fail" for row in report.rows):
+        rows = [_not_run(row) for row in rows]
     return _attach_lines(_scrub(rows, root), source, "urdf")
 
 
@@ -622,6 +641,16 @@ def _dir_parts(value: str) -> list[str] | None:
     return meshes._lexical_parts(value)
 
 
+class Unreadable(str):
+    """The reason a model file or an included one is not XML the screen can read (malformed, or a byte that is
+    not UTF-8 with no encoding declared), with where the reader stopped. Not a path outside the repository."""
+
+    def __new__(cls, reason: str, path: Path, line: int):
+        self = super().__new__(cls, reason)
+        self.path, self.line = path, line
+        return self
+
+
 INCLUDE_MISSING = "included file not found; not screened, MuJoCo not run"
 
 
@@ -641,6 +670,10 @@ def _mjcf_tree(main: Path, root: Path, bases: list[Path], out: dict[str, str]) -
         seen.add(key)
         try:
             tree = ET.parse(str(path)).getroot()
+        except ParseError as exc:
+            line = getattr(exc, "position", (1, 0))[0]
+            out[label] = Unreadable(f"line {line}: {str(exc).split(':', 1)[0]}", path, line)
+            return
         except Exception as exc:
             out[label] = f"file could not be screened ({type(exc).__name__}); MuJoCo not run"
             return
@@ -675,6 +708,11 @@ def _mjcf_tree(main: Path, root: Path, bases: list[Path], out: dict[str, str]) -
 _KEPT_WHEN_UNPARSED = frozenset({"parse", "mesh_path_unsafe", "xml_strict"})
 
 
+def _not_run(row: dict) -> dict:
+    return {"id": row.get("id"), "status": "skipped", "measured": {}, "threshold": row.get("threshold", {}),
+            "explanation": "Not run: the file did not parse."}
+
+
 def _skip_when_unparsed(rows: list[dict]) -> list[dict]:
     """A file that did not parse has no whole model to check. Every other row is marked skipped, so
     nothing passes on a file we could not read. The parse row keeps its fail."""
@@ -685,10 +723,7 @@ def _skip_when_unparsed(rows: list[dict]) -> list[dict]:
         if row.get("id") in _KEPT_WHEN_UNPARSED:
             out.append(row)
         else:
-            out.append({
-                "id": row.get("id"), "status": "skipped", "measured": {},
-                "threshold": row.get("threshold", {}), "explanation": "Not run: the file did not parse.",
-            })
+            out.append(_not_run(row))
     return out
 
 
@@ -1221,6 +1256,10 @@ def _check_mjcf(path: Path, root: Path, mesh_roots: list[Path], shown: str, comp
         text = path.read_text(encoding="utf-8", errors="replace")
         note = "MuJoCo was not run: a file it includes is not where it says."
         return FileReport(shown, "mjcf", "checked", note, _attach_lines(_scrub([include_missing_row(missing), *strict], root), text, "mjcf"))
+    if rejected and all(isinstance(why, Unreadable) or why == INCLUDE_MISSING for why in rejected.values()):
+        note = "MuJoCo was not run: the file, or one it includes, is not XML that can be read."
+        why = next(why for why in rejected.values() if isinstance(why, Unreadable))
+        return FileReport(shown, "mjcf", "checked", note, _unreadable_rows(why, path, root, strict))
     if rejected:
         text = path.read_text(encoding="utf-8", errors="replace")
         note = "MuJoCo was not run: the file names paths outside the repository, or a file could not be screened."
@@ -1240,6 +1279,10 @@ def _check_mjcf(path: Path, root: Path, mesh_roots: list[Path], shown: str, comp
         rows = v2.checks(path, compare_path=compare, root=root) if _takes_root(v2) else v2.checks(path, compare_path=compare)
         rows = mujoco_version_rows([*rows, *strict])
         rows += dynamics.rows(path)  # 0.1.12: contact_at_rest, servo_chatter (simulated, command line only)
+    except UnicodeDecodeError:
+        # A name MuJoCo holds as bytes that are not UTF-8 (an ISO-8859-1 file): MuJoCo loads it, its Python names do not read.
+        why = next((bad for source in screened or [path] if (bad := not_utf8(source)) is not None), Unreadable("a name is not UTF-8", path, 1))
+        return FileReport(shown, "mjcf", "checked", "A name in the file is not UTF-8.", _unreadable_rows(why, path, root, strict))
     except Exception as exc:
         return FileReport(shown, "mjcf", "error", f"checks crashed: {type(exc).__name__}: {exc}")
     scene = scene_name_note(rows, tree)
@@ -1300,6 +1343,44 @@ INCLUDE_MISSING_RULE = {
     "rule": "every file an MJCF includes is where the include names it (from the model's folder)",
     "source": "MuJoCo <include file=...>",
 }
+
+
+READABLE_RULE = {"rule": "the model file and the files it includes are well-formed XML in UTF-8", "source": "XML 1.0"}
+
+
+def not_utf8(path: Path) -> Unreadable | None:
+    """Where ``path`` first holds a byte that is not UTF-8 text, or None."""
+    data = path.read_bytes()
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        line = data.count(b"\n", 0, exc.start) + 1
+        return Unreadable(f"line {line}: a byte that is not UTF-8", path, line)
+    return None
+
+
+def unreadable_row(why: Unreadable, main: Path, root: Path) -> dict:
+    """The ``parse`` fail for a file that cannot be read, naming the file when it is an included one."""
+    name = rel(why.path, root)
+    bad = not_utf8(why.path)
+    reason = str(bad or why)
+    line = (bad or why).line
+    fix = ("Save it as UTF-8. MuJoCo may still load it, but its Python names, dm_control and other strict readers stop there."
+           if bad else "A strict XML reader stops there; fix it and run the check again.")
+    row = {
+        "id": "parse",
+        "status": "fail",
+        "measured": {"error": reason, "file": name},
+        "threshold": dict(READABLE_RULE),
+        "explanation": f"{name} cannot be read, {reason}. {fix} No other check ran.",
+    }
+    row["locations"] = [{"kind": "file", "name": "", "line": line if why.path == main else 1}]
+    return row
+
+
+def _unreadable_rows(why: Unreadable, path: Path, root: Path, strict: list[dict]) -> list[dict]:
+    text = path.read_text(encoding="utf-8", errors="replace")
+    return [_scrub([unreadable_row(why, path, root)], root)[0], *_attach_lines(_scrub(strict, root), text, "mjcf")]
 
 
 def include_missing_row(missing: list[str]) -> dict:

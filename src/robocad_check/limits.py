@@ -1280,8 +1280,61 @@ def check(model_path: Path, config_paths: list[Path], *, names: list[str] | None
     result["timing"] = _timing(model, [(p, n) for p, n in zip(paths[1:], shown[1:])], sim_dt, decimation, mujoco_decimation)
     if result["timing"].get("differs"):
         result["counts"]["differ"] += 1
+    _mark_tuned(result, model)
     result["exit_code"] = 1 if result["counts"]["differ"] else 0
     return result
+
+
+TUNED_MIN = 4  # joints, with at least two different stiffnesses: fewer can follow the rule by chance
+
+
+def _follows_rule(pairs: list[tuple[float, float]]) -> bool:
+    """(stiffness, damping) per joint: every damping is 2 x sqrt(stiffness) within 1%."""
+    return all(k > 0.0 and abs(d / (2.0 * math.sqrt(k)) - 1.0) <= 0.01 for k, d in pairs)
+
+
+def _mark_tuned(result: dict, model: Side) -> None:
+    """Damping set per simulator on purpose is shown as info, not counted (0.1.27, 21 Dec 2026).
+
+    A public humanoid's team confirmed that its MuJoCo damping is tuned for stability; the check had called
+    all 12 values mismatches and failed. Both sides have to look chosen: the training damping follows
+    2 x sqrt(stiffness) on every joint, over at least two stiffnesses, and the MJCF writes one damping of its
+    own, above 0, on every joint. And nothing else may differ between the two files, so a changed effort,
+    armature or stiffness, a slip in one damping, or a damping nobody set still counts."""
+    if model.kind != "mjcf" or result["timing"].get("differs"):
+        return
+    for column in result["columns"]:
+        name = column["file"]
+        cells = [(row["joint"], row["quantity"], cell) for row in result["joints"] for cell in row["values"] if cell["file"] == name]
+        damping = {joint: cell for joint, quantity, cell in cells if quantity == "damping" and cell["differs"] is not None}
+        stiffness = {joint: cell["config"] for joint, quantity, cell in cells
+                     if quantity == "stiffness" and cell["differs"] is False and cell["config"]}
+        if len(damping) < TUNED_MIN or not all(cell["differs"] for cell in damping.values()) or not set(damping) <= set(stiffness):
+            continue
+        if any(cell["differs"] for _, quantity, cell in cells if quantity != "damping"):
+            continue
+        if len({stiffness[joint] for joint in damping}) < 2 or not _follows_rule([(stiffness[j], c["config"]) for j, c in damping.items()]):
+            continue
+        stated = [cell["model"] for cell in damping.values()]
+        if any((joint, "damping") in model.defaults for joint in damping) or min(stated) <= 0.0 or max(stated) / min(stated) > 1.01:
+            continue
+        ratios = [cell["ratio"] for cell in damping.values()]
+        for cell in damping.values():
+            cell.update(kind="info", differs=None, tuned=True)
+            cell.pop("rounding", None)
+        item = {"file": name, "quantity": "damping", "joints": list(damping), "model_value": stated[0],
+                "ratio_min": min(ratios), "ratio_max": max(ratios)}
+        result.setdefault("tuned", []).append(item)
+        result["counts"]["differ"] -= len(damping)
+        result["counts"]["tuned"] = result["counts"].get("tuned", 0) + len(damping)
+
+
+def _tuned_text(result: dict, item: dict) -> str:
+    return (f"Damping looks tuned on purpose for each simulator on {len(item['joints'])} joints, so it is shown as info and not counted: "
+            f"{item['file']} has {_ratio_text(item['ratio_min'], item['ratio_max'])} the damping of {result['model']}. There it is "
+            f"2 x sqrt(stiffness) on every joint (the critical-damping rule for a unit mass), {result['model']} holds "
+            f"{_num(item['model_value'])} on every joint, and nothing else that was compared differs. If it is not on purpose, a policy "
+            "trained with one damping meets another.")
 
 
 def _timing(model: Side, configs: list[tuple[Path, str]], sim_dt, decimation, mujoco_decimation) -> dict:
@@ -1393,6 +1446,7 @@ def questions(result: dict) -> list[str]:
                 text += (f" If not, give the MJCF the trained value; with integrator=\"{integrator}\" (explicit), a large damping "
                          "can be unstable at this timestep, so check the result in simulation.")
         out.append(text)
+    out += [_tuned_text(result, item) for item in result.get("tuned", [])]
     for column in result["columns"]:
         pairs = []
         for row in result["joints"]:
@@ -1405,6 +1459,8 @@ def questions(result: dict) -> list[str]:
                           for c in r["values"] if c["file"] == column["file"]), None)
                 if k:
                     pairs.append((cell["config"], 2.0 * math.sqrt(k)))
+        if any(item["file"] == column["file"] for item in result.get("tuned", [])):
+            continue  # said in its own line above
         if len(pairs) > 1 and all(abs(d / c - 1.0) <= 0.01 for d, c in pairs):
             out.append(f"Note ({column['file']}): damping is 2 x sqrt(stiffness) on all {len(pairs)} joints, the critical-damping "
                        "rule for a unit mass, so the trained value looks chosen rather than copied.")
@@ -1461,6 +1517,10 @@ def summary(result: dict) -> str:
         return (f"{_subject(result)} in {result['model']} and {files} differ on {counts['differ']} of {counts['compared']} joint values "
                 "compared. This says where they differ, not which is right.")
     if counts["compared"]:
+        tuned = counts.get("tuned", 0)
+        if tuned:
+            return (f"{_subject(result)} in {result['model']} and {files} agree within {TOLERANCE:.1%} on {counts['compared'] - tuned} of "
+                    f"{counts['compared']} joint values compared; the other {tuned} are damping that looks tuned on purpose, shown as info.")
         return f"{_subject(result)} in {result['model']} and {files} agree within {TOLERANCE:.1%} on all {counts['compared']} joint values compared."
     info = sum(1 for row in result["joints"] for cell in row["values"] if cell.get("kind") == "info" and cell["config"] is not None)
     robot = result.get("robot_config")
@@ -1580,6 +1640,9 @@ def row(result: dict) -> dict:
         status = "warn"
         explanation = (f"Joint limits differ from {files} on {len(diffs)} of {counts['compared']} values compared: {shown}{more}. "
                        "This says where they differ, not which is right.")
+    elif result.get("tuned"):
+        status = "info"
+        explanation = summary(result) + " " + " ".join(_tuned_text(result, item) for item in result["tuned"])
     elif counts["compared"]:
         status = "pass"
         explanation = f"Joint limits agree with {files} within {TOLERANCE:.1%} on all {counts['compared']} values compared."
@@ -1594,6 +1657,8 @@ def row(result: dict) -> dict:
             "columns": [c["file"] for c in result["columns"]],
             "config_names": {c["file"]: c["config"] for c in result["columns"] if c.get("config")},
             "compared": counts["compared"],
+            **({"tuned": [{"file": item["file"], "quantity": item["quantity"], "joint": joint} for item in result["tuned"] for joint in item["joints"]]}
+               if result.get("tuned") else {}),
             "differ": diffs,
             "config_only": {c["file"]: c["config_only"] for c in result["columns"] if c["config_only"]},
             "ambiguous": [dict(item, file=c["file"]) for c in result["columns"] for item in c["ambiguous"]],

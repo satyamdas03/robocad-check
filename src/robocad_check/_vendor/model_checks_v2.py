@@ -481,30 +481,70 @@ def bare_root(model: tier1.RobotModel) -> str | None:
     return root
 
 
+CARRIED_TENSOR_NOTE = ("Exempt: {names} states mass 0 and a zero tensor, and the links fixed to it carry the mass, so a loader "
+                       "that merges fixed joints takes their tensor; mass_nonpositive exempts it the same way.")
+
+
+def carried_bare(model: tier1.RobotModel, carried: list[str]) -> list[str]:
+    """The links ``mass_nonpositive`` exempts as carried (``carry_fixed_mass``) whose tensor is all zero too
+    (0.1.27, 21 Dec 2026: a rotor hub with its body on a fixed joint, which MuJoCo loads)."""
+    return [name for name in carried if (link := model.links.get(name)) is not None and link.has_inertial
+            and all(v == 0.0 for v in (*link.inertia_diag, *link.inertia_offdiag))]
+
+
+POINT_MASS_SHARE = 0.01  # of the body its fixed joints make
+POINT_MASS_NOTE = ("Exempt: point mass(es), a small mass with a zero tensor on a fixed joint, at most 1% of the part they are fixed to: {names}.")
+
+
+def point_masses(model: tier1.RobotModel) -> list[str]:
+    """Links on fixed joints with a small mass and an all-zero tensor (0.1.27, 21 Dec 2026: the documented 1 g
+    virtual links of a public wheeled biped, failed as "not positive definite"). A point mass is a real reading
+    of that, and merged into a part at least 99 times heavier that has a tensor it changes nothing. A heavier
+    link (a 0.1 kg sensor with a zero tensor) is still judged."""
+    group = joined_groups(model)
+    total = joined_masses(model)
+    solid = {group[name] for name, link in model.links.items() if link.has_inertial and all(v > 0.0 for v in link.inertia_diag)}
+    return sorted(name for name, link in model.links.items()
+                  if link.has_inertial and group[name] in solid and 0.0 < link.mass_kg <= POINT_MASS_SHARE * total[name]
+                  and all(v == 0.0 for v in (*link.inertia_diag, *link.inertia_offdiag)))
+
+
 def exempt_bare_root(row: dict, model: tier1.RobotModel, root: str) -> dict:
-    """Re-run ``inertia_pd`` / ``inertia_zeroish`` with the bare root read as stating no inertial (and
-    the welded frames the row already exempts). Unchanged rows come back as they were."""
+    """``exempt_bare`` for the bare root link."""
+    return exempt_bare(row, model, [root], "exempt_root", ROOT_NOTE.format(name=root))
+
+
+EXEMPT_KEYS = ("exempt_welded_frames", "exempt_carried", "exempt_point_mass")
+
+
+def exempt_bare(row: dict, model: tier1.RobotModel, names: list[str], key: str, note: str) -> dict:
+    """Re-run ``inertia_pd`` / ``inertia_zeroish`` with the links ``names`` read as stating no inertial (and
+    those the row already exempts). Unchanged rows come back as they were."""
     if row["status"] == "pass":
         return row
     check = {"inertia_pd": tier1.check_inertia_pd, "inertia_zeroish": tier1.check_inertia_zeroish}[row["id"]]
     bare = copy.deepcopy(model)
-    for name in [root, *row["measured"].get("exempt_welded_frames", [])]:
+    kept = {k: row["measured"][k] for k in EXEMPT_KEYS if row["measured"].get(k)}
+    for name in [*names, *(name for group in kept.values() for name in group)]:
         if name in bare.links:
             bare.links[name].has_inertial = False
     result = check(bare)
     if result.status == row["status"]:
         flagged = {k: v for k, v in result.measured.items() if isinstance(v, list)}
-        before = {k: v for k, v in row["measured"].items() if isinstance(v, list) and k != "exempt_welded_frames"}
+        before = {k: v for k, v in row["measured"].items() if isinstance(v, list) and k not in EXEMPT_KEYS}
         if flagged == before:
             return row
     measured = dict(result.measured)
-    if row["measured"].get("exempt_welded_frames"):
-        measured["exempt_welded_frames"] = row["measured"]["exempt_welded_frames"]
-    measured["exempt_root"] = [root]
+    measured.update(kept)
+    measured[key] = list(names)
     measured["tier1_status"] = row["measured"].get("tier1_status", row["status"])
     frames = row["measured"].get("exempt_welded_frames") or []
     frame_note = f" {FRAME_NOTE_URDF.format(names=', '.join(frames))}" if frames else ""
-    explanation = f"{result.explanation}{frame_note} {ROOT_NOTE.format(name=root)}"
+    carried = kept.get("exempt_carried")
+    carried_note = f" {CARRIED_TENSOR_NOTE.format(names=', '.join(carried))}" if carried else ""
+    points = kept.get("exempt_point_mass")
+    point_note = f" {POINT_MASS_NOTE.format(names=', '.join(points))}" if points else ""
+    explanation = f"{result.explanation}{frame_note}{carried_note}{point_note} {note}"
     return {"id": row["id"], "status": result.status, "measured": measured, "threshold": result.threshold, "explanation": explanation}
 
 
@@ -541,6 +581,68 @@ def check_inertia_triangle(model: tier1.RobotModel):
 # cleared on 3 kits (all HEBI) and changed nowhere else. ``RoboCAD-web/src/checks/v2.ts``
 # (``exemptMimicEffort``) mirrors it.
 MIMIC_EFFORT_NOTE = "mimic joint(s) follow another joint and have no drive of their own, so they are not held to effort and velocity"
+
+
+def joined_groups(model: tier1.RobotModel) -> dict[str, str]:
+    """Each link -> one link that stands for every link fixed joints put in the same body."""
+    group = {name: name for name in model.links}
+
+    def top(name: str) -> str:
+        while group[name] != name:
+            name = group[name]
+        return name
+
+    for joint in model.joints:
+        if joint.kind == "fixed" and joint.parent in group and joint.child in group:
+            group[top(joint.child)] = top(joint.parent)
+    return {name: top(name) for name in model.links}
+
+
+def joined_masses(model: tier1.RobotModel) -> dict[str, float]:
+    """Each link's mass with every link joined to it by fixed joints: the body a loader makes of them."""
+    group = joined_groups(model)
+    total: dict[str, float] = {}
+    for name, link in model.links.items():
+        total[group[name]] = total.get(group[name], 0.0) + max(link.mass_kg, 0.0)
+    return {name: total[group[name]] for name in model.links}
+
+
+JOINED_RATIO_NOTE = ("Not counted, a light link with the mass on links fixed to it, so the moving body is within 100x: joint(s)")
+
+
+def joined_mass_ratio(row: dict, model: tier1.RobotModel) -> dict:
+    """``mass_ratio`` without the joints whose two bodies are within 100x once fixed joints are merged
+    (0.1.27, 21 Dec 2026: a 1e-9 kg placeholder welded to a 0.8 kg arm). ``model``: a URDF as read, or an MJCF
+    through ``joined_model``. A pair is only ever taken off, never added."""
+    pairs = (row.get("measured") or {}).get("pairs") or []
+    if row.get("id") != "mass_ratio" or row.get("status") != "warn" or not pairs:
+        return row
+    mass = joined_masses(model)
+    left, joined = [], []
+    for pair in pairs:
+        a, b = mass.get(pair["parent"], 0.0), mass.get(pair["child"], 0.0)
+        ratio = max(a, b) / min(a, b) if min(a, b) > 0.0 else float("inf")
+        if ratio > extra.MASS_RATIO_MAX:
+            left.append(pair)
+        else:
+            joined.append({"joint": pair["joint"], "ratio": pair["ratio"], "joined_ratio": ratio})
+    if not joined:
+        return row
+    measured = {**row["measured"], "pairs": left, "joined_ok": joined, "tier1_status": row["status"]}
+    text = (f"{len(left)} moving joint(s) join links more than 100x apart in mass, which can make a simulator unstable; check both masses."
+            if left else "No moving joint joins bodies more than 100x apart in mass.")
+    return {**row, "status": "warn" if left else "pass", "measured": measured,
+            "explanation": f"{text} {JOINED_RATIO_NOTE} {', '.join(item['joint'] for item in joined)}."}
+
+
+def ratio_model(path: str | Path) -> tier1.RobotModel | None:
+    """The model ``joined_mass_ratio`` reads: fixed joints as the file (URDF) or MuJoCo (MJCF) has them."""
+    if not is_mjcf(path):
+        model = tier1.load_urdf(path)
+        return None if model.parse_error else model
+    model = tier1.load_mjcf(path)
+    structure = None if model.parse_error else mjcf_structure(path)
+    return None if structure is None else joined_model(model, structure)
 
 
 def exempt_mimic_effort(row: dict, mimic: set[str] | frozenset[str]) -> dict:
@@ -586,6 +688,14 @@ def correct_rows(rows: list[dict], path: str | Path) -> list[dict]:
         # 0.1.15: only a root the mass_nonpositive row itself exempts (no inertial, or one fixed child),
         # so the note's "exempts it the same way" holds in the same report. 0.1.14 took any bare root.
         mass = next((row for row in rows if row["id"] == "mass_nonpositive"), None)
+        carried = carried_bare(model, ((mass or {}).get("measured") or {}).get("exempt_carried", []))
+        if carried:
+            note = CARRIED_TENSOR_NOTE.format(names=", ".join(carried))
+            rows = [exempt_bare(row, model, carried, "exempt_carried", note) if row["id"] in ("inertia_pd", "inertia_zeroish") else row for row in rows]
+        points = point_masses(model)
+        if points:
+            note = POINT_MASS_NOTE.format(names=", ".join(points))
+            rows = [exempt_bare(row, model, points, "exempt_point_mass", note) if row["id"] in ("inertia_pd", "inertia_zeroish") else row for row in rows]
         if root is None or mass is None or root not in (mass.get("measured") or {}).get("exempt_root", []):
             return rows
         return [exempt_bare_root(row, model, root) if row["id"] in ("inertia_pd", "inertia_zeroish") else row for row in rows]
@@ -1149,6 +1259,9 @@ def checks(
     if any(row["id"] == "inertia_too_large" and row["status"] == "fail" for row in extra_rows):
         frames = inertia_frames(path)
         extra_rows = [exempt_frames_too_large(row, frames, "mjcf" if is_mjcf(path) else "urdf") for row in extra_rows]
+    if any(row["id"] == "mass_ratio" and row["status"] == "warn" for row in extra_rows):
+        joined = ratio_model(path)
+        extra_rows = extra_rows if joined is None else [joined_mass_ratio(row, joined) for row in extra_rows]
     gap_rows = gaps.checks_gaps(path, mesh_diagonals=extra_mesh_diagonals, mesh_boxes=extra_mesh_boxes)
     if stated:
         extra_rows, gap_rows = stated[1], stated[2]

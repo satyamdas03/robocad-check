@@ -27,6 +27,7 @@ does break that build.
 """
 from __future__ import annotations
 
+import bisect
 import io
 import os
 import re
@@ -75,6 +76,12 @@ _DECL = re.compile(rb"<[?!][^>]*>")
 _ROOT_OPEN = re.compile(rb"<([A-Za-z_:][-A-Za-z0-9_:.]*)")
 
 
+# A start tag with its attributes, and one attribute glued to the next: ``name="a"pos="0 0 1"``.
+_TAG = re.compile(rb"<[A-Za-z_:][-\w:.]*\s+[-\w:.]+\s*=\s*(?:\"[^\"]*\"|'[^']*')(?:\s*[-\w:.]+\s*=\s*(?:\"[^\"]*\"|'[^']*'))+")
+_GLUED = re.compile(rb"[-\w:.]+\s*=\s*(?:\"[^\"]*\"|'[^']*')(?=[A-Za-z_:])")
+NO_SPACE = "no space between two attributes"
+
+
 def _position(data: bytes, offset: int) -> tuple[int, int]:
     line = data.count(b"\n", 0, offset) + 1
     start = data.rfind(b"\n", 0, offset) + 1
@@ -87,12 +94,13 @@ def _inside(offset: int, spans: list[tuple[int, int]]) -> bool:
 
 def lenient(data: bytes) -> tuple[bytes, Problem] | None:
     """The text as TinyXML2 reads it, and what was wrong, when a strict parse fails only because of a
-    comment problem. None when the file parses strictly, or when the repair does not make it parse."""
+    comment problem or two attributes with no space between them. None when the file parses strictly, or when the repair does not make it parse."""
     error = strict_error(data)
     if error is None:
         return None
     out = bytearray(data)
     comments: list[tuple[int, int]] = []
+    skipped: list[tuple[int, int]] = []  # CDATA sections
     causes: list[tuple[int, str]] = []
     nested = False
     index = 0
@@ -105,6 +113,7 @@ def lenient(data: bytes) -> tuple[bytes, Problem] | None:
             if end < 0:
                 return None
             index = end + 3
+            skipped.append((token.start(), index))
             continue
         start, body = token.start(), token.end()
         end = data.find(b"-->", body)
@@ -144,9 +153,19 @@ def lenient(data: bytes) -> tuple[bytes, Problem] | None:
                         if out[k] not in b" \t\r\n":
                             out[k] = 0x20
 
+    spans = sorted(comments + skipped)
+    starts = [span[0] for span in spans]
+    glued = []
+    for tag in _TAG.finditer(out):
+        near = bisect.bisect_right(starts, tag.start()) - 1
+        if near < 0 or tag.start() >= spans[near][1]:
+            glued += [tag.start() + pair.end() for pair in _GLUED.finditer(tag.group())]
+    causes += [(at, NO_SPACE) for at in glued]
+
     if not causes:
         return None
-    repaired = bytes(out)
+    parts = [bytes(out[begin:end]) for begin, end in zip([0, *glued], [*glued, len(out)])]
+    repaired = b" ".join(parts)
     if strict_error(repaired) is not None:
         return None
     first_at, first_cause = min(causes)
@@ -259,6 +278,8 @@ def row(files: list[tuple[str, Problem, bool]], *, loader: str) -> dict | None:
     ]
     first = entries[0]
     where = f"{first['file']} line {first['line']}, column {first['column']}"
+    advice = ("Put a space between the two attributes." if first["cause"] == NO_SPACE
+              else "Remove the '--' inside the comment (do not nest comments).")
     more = f" (and {len(entries) - 1} more file(s))" if len(entries) > 1 else ""
     return {
         "id": "xml_strict",
@@ -268,6 +289,6 @@ def row(files: list[tuple[str, Problem, bool]], *, loader: str) -> dict | None:
         "explanation": (
             f"A strict XML parser rejects this model: {first['reason']} at {where}{more}, from {first['cause']}. "
             f"{loader} loads it, and these checks read it the same way, but lxml, xmllint and ROS Python tooling "
-            "will not. Remove the '--' inside the comment (do not nest comments)."
+            f"will not. {advice}"
         ),
     }

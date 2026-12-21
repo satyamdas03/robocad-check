@@ -81,14 +81,23 @@ def _bare(file: str) -> str:
     return file
 
 
-def includer_angle(text: str, name: str) -> str | None:
+def includer_angle(text: str, name: str, read=None) -> str | None:
     """For the MJCF ``text`` of another file in the same folder: ``"radian"`` or ``"degree"`` when it
     includes the file called ``name`` (``<include file>`` resolved against its folder), else ``None``.
-    The last ``<compiler angle>`` it states wins; none stated is MuJoCo's default, degree."""
+    The last ``<compiler angle>`` it states wins; none stated is MuJoCo's default, degree. ``read(file)``
+    gives the text of another file in the folder it includes, or None: the ``<compiler>`` may sit there
+    (0.1.27, an arm whose ``complete.xml`` includes ``common.xml``, with the compiler, and then the arm)."""
     text = _COMMENT.sub("", text)
     files = [(m.group(2) if m.group(2) is not None else m.group(3)).replace("\\", "/") for m in _INCLUDE.finditer(text)]
     if not any(_bare(f) == name for f in files):
         return None
+    if read is not None:
+        def spliced(m):
+            file = _bare((m.group(2) if m.group(2) is not None else m.group(3)).replace("\\", "/"))
+            other = read(file) if file != name and "/" not in file else None
+            return m.group(0) if other is None else _COMMENT.sub("", other) + m.group(0)
+
+        text = _INCLUDE.sub(spliced, text)
     angle = "degree"
     for m in _COMPILER.finditer(text):
         a = _ANGLE.search(m.group(1))
@@ -105,14 +114,16 @@ def radian_includers(path: str | Path) -> list[str]:
         siblings = sorted((p for p in path.parent.iterdir() if p.suffix.lower() == ".xml" and p.name != path.name and p.is_file()), key=lambda p: p.name)
     except OSError:
         return out
+    texts: dict[str, str] = {}
     for other in siblings[:SIBLINGS_MAX]:
         try:
             if other.stat().st_size > SIBLING_BYTES_MAX:
                 continue
-            text = other.read_text(encoding="utf-8", errors="replace")
+            texts[other.name] = other.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        if includer_angle(text, path.name) == "radian":
+    for other in siblings[:SIBLINGS_MAX]:
+        if other.name in texts and includer_angle(texts[other.name], path.name, texts.get) == "radian":
             out.append(other.name)
     return out
 

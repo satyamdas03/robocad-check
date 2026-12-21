@@ -262,6 +262,9 @@ def _inertial_missing(m: dict, fmt: str) -> str:
             "moves differently in each simulator.")
 
 
+SMALL_EXCESS = 0.01  # rad or m
+
+
 def _rest_outside(m: dict, fmt: str) -> str | None:
     best = None
     for item in m.get("outside", []):
@@ -282,6 +285,9 @@ def _rest_outside(m: dict, fmt: str) -> str | None:
     if best is None:
         return None
     deg = f" ({_n(math.degrees(best[1]))} degrees if it is a hinge)"
+    if best[1] < SMALL_EXCESS:  # too small to throw anything, but Isaac Lab compares with no tolerance
+        return (f"Worst: {best[0]} starts {_n(best[1])} past its limit{deg}. Too small to push the robot, but Isaac Lab stops at "
+                "start when a joint's default position is outside its limits by any amount, unless the config sets another start pose.")
     return (f"Worst: {best[0]} starts {_n(best[1])} past its limit{deg}. On the first step the limit "
             "pushes it back: a jump the real robot never makes, in every episode that starts from this pose.")
 
@@ -304,6 +310,11 @@ def _limits_zero_range(m: dict, fmt: str) -> str | None:
 
 def _inertia_placeholder(m: dict, fmt: str) -> str | None:
     impossible = [i for i in [*m.get("round_placeholder", []), *m.get("below_floor", [])] if isinstance(i.get("times_below"), (int, float))]
+    turning = [i for i in impossible if not i.get("slides_only")]
+    if impossible and not turning:
+        return ("These links only slide, so nothing changes while the base is fixed. It starts to matter when the base "
+                "is free to turn, or a joint that turns is added above them.")
+    impossible = turning
     if impossible:
         worst = max(impossible, key=lambda i: i["times_below"])
         return (f"Worst: {worst['link']}'s inertia is {_n(worst['times_below'])} times below what even a solid "
