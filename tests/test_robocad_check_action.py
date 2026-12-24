@@ -480,6 +480,44 @@ def test_a_training_repo_with_no_model_file_of_its_own_is_not_an_error(workspace
     assert "Training setup" in comment and out["training-exit-code"] == "1"
 
 
+@needs_bash
+def test_python_files_in_the_checked_repository_are_never_run(workspace):
+    # security review, 24 Dec 2026: python -c looks in the current folder first, so a pull request's json.py ran
+    cwd = workspace["cwd"]
+    marker = cwd.parent / "ran.txt"
+    (cwd / "json.py").write_text(f"open({marker.as_posix()!r}, 'w').close()\nraise SystemExit(0)\n", encoding="utf-8")
+    # the installed command, unlike python -m, does not look in the current folder
+    shim = cwd.parent / "bin" / "robocad-check"
+    boot = "import sys; sys.path[:] = [p for p in sys.path if p]; from robocad_check.cli import main; sys.exit(main(sys.argv[1:]))"
+    shim.write_text(f'#!/usr/bin/env bash\nexec "{Path(sys.executable).as_posix()}" -c "{boot}" "$@"\n', encoding="utf-8", newline="\n")
+    # -S: start-up files on a developer's machine may load json early, which hides the problem a clean runner has
+    clean = cwd.parent / "bin" / "python"
+    clean.write_text(f'#!/usr/bin/env bash\nexec "{Path(sys.executable).as_posix()}" -S "$@"\n', encoding="utf-8", newline="\n")
+    clean.chmod(0o755)
+    env = {**workspace["env"], "RC_CHANGED_ONLY": "false", "RC_PUSH_BEFORE": "", "RC_PATHS": "clean_bot/urdf/defective.urdf"}
+    _run_step("Check robot models", env, cwd)
+    out = _outputs(workspace["outputs"])
+    assert not marker.exists()
+    assert out["exit-code"] == "1" and int(out["fails"]) >= 1
+
+
+def test_every_python_call_in_the_action_is_isolated():
+    calls = re.findall(r"(?<![\w./-])python (-\S+)", (ACTION_DIR / "action.yml").read_text(encoding="utf-8"))
+    assert len(calls) >= 3 and set(calls) == {"-I"}  # -m and -c look in the current folder, the checked repository
+
+
+@needs_bash
+@pytest.mark.parametrize("paths, code", [
+    ("clean_bot/urdf/defective.urdf\nmissing.urdf", "2"),  # one path that matches nothing does not excuse the other
+    ("missing.urdf\nalso_missing.urdf", "0"),  # nothing here to check: the training setup decides
+])
+def test_one_missing_path_does_not_excuse_the_others(workspace, paths, code):
+    # security review, 24 Dec 2026: with a training setup, one path that matched nothing turned the run into a pass
+    env = {**workspace["env"], "RC_CHANGED_ONLY": "false", "RC_PUSH_BEFORE": "", "RC_TRAINING": "lib/r.urdf train/cfg.py\n", "RC_PATHS": paths}
+    _run_step("Check robot models", env, workspace["cwd"])
+    assert _outputs(workspace["outputs"])["exit-code"] == code
+
+
 # 20 Dec 2026 (0.1.25): the Action's cad input adds the CAD export check (robocad-check --cad).
 CAD_ROWS = {"export_limits", "com_frame", "mesh_folder"}
 

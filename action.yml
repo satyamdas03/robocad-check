@@ -154,7 +154,8 @@ runs:
           fi
           spec="${own}${extras}"
         fi
-        python -m pip install --disable-pip-version-check --quiet "$spec"
+        # python -I everywhere: without it, -m and -c run a pip.py or json.py from the repository being checked.
+        python -I -m pip install --disable-pip-version-check --quiet "$spec"
         robocad-check --version
 
     - name: Check robot models
@@ -200,17 +201,18 @@ runs:
           args+=(--changed-since "$base")
         fi
         read -r -a paths <<< "$(printf '%s' "$RC_PATHS" | tr '\n' ' ')"
+        asked=${#paths[@]}; [ "$asked" -gt 0 ] || asked=1  # no path given: the whole folder
         code=0
         robocad-check "${args[@]}" -- "${paths[@]}" 2> "$out/stderr.txt" || code=$?
         cat "$out/stderr.txt" >&2
-        if [ "$code" = 2 ] && [ ! -f "$out/report.json" ] && [ -n "$(printf '%s' "${RC_TRAINING:-}" | tr -d '[:space:]')" ] && grep -q "no model file matched" "$out/stderr.txt"; then
+        if [ "$code" = 2 ] && [ ! -f "$out/report.json" ] && [ -n "$(printf '%s' "${RC_TRAINING:-}" | tr -d '[:space:]')" ] && [ "$(grep -c "^robocad-check: no model file matched: " "$out/stderr.txt")" = "$asked" ]; then
           # A training repository that takes its robot file from a library has no model file of its own:
           # nothing to check here, and the training setup is checked in the next step.
           code=0
           printf '%s\n## RoboCAD model check\n\n**No robot model files in this repository;** the training setup is checked below.\n' '<!-- robocad-check -->' > "$out/summary.md"
         fi
         if [ -f "$out/summary.md" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then cat "$out/summary.md" >> "$GITHUB_STEP_SUMMARY"; fi
-        counts=$(python -c "import json,sys; t=json.load(open(sys.argv[1]))['totals']; print(t['fail'], t['warn'])" "$out/report.json" 2>/dev/null || echo "0 0")
+        counts=$(python -I -c "import json,sys; t=json.load(open(sys.argv[1]))['totals']; print(t['fail'], t['warn'])" "$out/report.json" 2>/dev/null || echo "0 0")
         {
           fails=${counts% *}
           warns=${counts#* }
@@ -246,7 +248,7 @@ runs:
           cd "${RC_WORKDIR:-.}" || { echo "::error::working-directory '${RC_WORKDIR}' does not exist"; exit 1; }
           while IFS= read -r pkg; do
             [ -z "$pkg" ] && continue
-            python -m pip install --disable-pip-version-check --quiet --no-deps --only-binary :all: "$pkg" || worst=2
+            python -I -m pip install --disable-pip-version-check --quiet --no-deps --only-binary :all: "$pkg" || worst=2
           done <<< "${RC_TRAINING_PACKAGES:-}"
           i=0
           while IFS= read -r line; do
