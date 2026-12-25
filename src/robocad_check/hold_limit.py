@@ -34,6 +34,7 @@ G = 9.81
 MARGIN = 1.05  # masses in these files are not known to better than a few per cent
 CELLS = 36  # the grid over the sphere: 5 degrees
 PASSES = 200
+SETTLED = 1e-6  # a climb stops when a pass over the joints gains less than this share: far inside MARGIN, and on a robot with many joints the rest is the time budget
 WALL_BUDGET = 30.0  # s for one file
 RULE = {"rule": f"for each moving joint, the largest gravity load over the poses its joints allow (base fixed upright, link collisions ignored) is "
                 f"at most {MARGIN:g} x its limit (a question: shown, not counted)"}
@@ -86,7 +87,7 @@ def climb(load, joints: list[tuple[bool, float, float]], start: list[float], dea
                 got = at(x)
                 if got > value + 1e-13 * max(1.0, abs(value)):
                     q[i], value = x, got
-        if value <= before + 1e-13 * max(1.0, abs(before)):
+        if value <= before + SETTLED * max(1.0, abs(before)):
             break
     return value, q
 
