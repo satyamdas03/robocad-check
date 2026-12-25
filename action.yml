@@ -204,7 +204,8 @@ runs:
         asked=${#paths[@]}; [ "$asked" -gt 0 ] || asked=1  # no path given: the whole folder
         rm -f "$out/report.json" "$out/results.sarif" "$out/summary.md" "$out/junit.xml"  # never read an earlier run's report as this one's
         code=0
-        robocad-check "${args[@]}" -- "${paths[@]}" 2> "$out/stderr.txt" || code=$?
+        # bash 3.2 on macOS: an empty list is an unbound variable under set -u, so it is expanded only when it has entries
+        robocad-check "${args[@]}" -- ${paths[@]+"${paths[@]}"} 2> "$out/stderr.txt" || code=$?
         cat "$out/stderr.txt" >&2
         if [ "$code" = 2 ] && [ ! -f "$out/report.json" ] && [ -n "$(printf '%s' "${RC_TRAINING:-}" | tr -d '[:space:]')" ] && [ "$(grep -c "^robocad-check: no model file matched: " "$out/stderr.txt")" = "$asked" ]; then
           # A training repository that takes its robot file from a library has no model file of its own:
