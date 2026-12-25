@@ -10,7 +10,8 @@ When the file names a servo the table lists at more than one voltage (the SO-101
 7.4 V and 12 V), the torque and speed depend on a voltage the file does not state, so every joint is
 refused and the summary says how to name the group.
 
-Exit codes: 0 no mismatch (refusals included); 1 at least one mismatch; 2 bad usage or an unreadable file.
+Exit codes: 0 no mismatch, with at least one value compared; 1 at least one mismatch; 2 bad usage, an unreadable
+file, or nothing compared (0.1.28: a file refused on every joint used to exit 0).
 """
 from __future__ import annotations
 
@@ -124,13 +125,19 @@ def check(path: Path, table: mv.Table, mapping: dict | None = None, group: str |
         "counts": counts,
         "findings": [asdict(f) for f in findings],
         "refusal": refusal(findings, table),
-        "exit_code": 1 if counts["mismatch"] else 0,
+        "exit_code": 1 if counts["mismatch"] else (0 if counts["pass"] else 2),
     }
 
 
 def lines(result: dict) -> list[str]:
     counts = result["counts"]
-    out = [f"model {result['file']}: {len(result['findings'])} findings: {counts['pass']} pass, "
+    out = []
+    if not counts["pass"] and not counts["mismatch"]:
+        why = "" if result["findings"] else (
+            f" {result['file']} has no revolute joint with a limit." if _kind(Path(result["file"])) == "urdf" else
+            f" {result['file']} has no actuator with a force limit to read.")
+        out.append(f"Not compared: no value in {result['file']} was checked against a maker value. This is not a pass.{why}")
+    out += [f"model {result['file']}: {len(result['findings'])} findings: {counts['pass']} pass, "
            f"{counts['mismatch']} mismatch, {counts['refused']} refused"]
     for f in result["findings"]:
         head = f"{f['status']:<8} {f['target']:<8} {f['quantity']:<9}"

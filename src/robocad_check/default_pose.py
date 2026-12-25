@@ -25,7 +25,8 @@ expression is named as not a number. Angles are read as radians (metres for slid
 Per joint the report gives the model value, the config value and the difference (config minus model).
 Joints named on one side only are listed by name. The check says where the two differ, not which is right.
 
-Exit codes: 0 no difference (refusals included); 1 at least one difference; 2 bad usage or an unreadable file.
+Exit codes: 0 no difference, with at least one angle compared; 1 at least one difference; 2 bad usage, an
+unreadable file, or no angle compared (0.1.28: a refusal, or a URDF, which states no pose, used to exit 0).
 """
 from __future__ import annotations
 
@@ -209,7 +210,7 @@ def check(model_path: Path, config_path: Path, *, key: str | None = None, line: 
         "config_source": None if config["refusal"] else f"{'default_joint_angles' if config['kind'] == 'legged_gym' else 'init_state joint_pos'} (line {config['line']})",
         "tolerance": TOLERANCE, "joints": [], "config_only": [], "model_only": [], "ambiguous": [],
         "not_a_number": [], "not_compared": [{"joint": k, "why": v} for k, v in model["not_compared"].items()],
-        "refusal": model["refusal"] or config["refusal"], "counts": {"compared": 0, "differ": 0}, "exit_code": 0,
+        "refusal": model["refusal"] or config["refusal"], "counts": {"compared": 0, "differ": 0}, "exit_code": 2,
     }
     if result["refusal"]:
         return result
@@ -243,18 +244,14 @@ def check(model_path: Path, config_path: Path, *, key: str | None = None, line: 
             result["counts"]["compared"] += 1
             result["counts"]["differ"] += int(row["differs"])
         result["joints"].append(row)
-    result["exit_code"] = 1 if result["counts"]["differ"] else 0
+    result["exit_code"] = 1 if result["counts"]["differ"] else (0 if result["counts"]["compared"] else 2)
     return result
 
 
 def summary(result: dict) -> str:
-    if result["refusal"]:
-        return result["refusal"]
-    if result["model_source"] is None:
-        return (
-            f"{result['model']} states no default pose (a URDF has no field for one), so no angle was compared. "
-            f"The config sets {len(result['joints'])} of the URDF's moving joints."
-        )
+    if not result["counts"]["compared"]:
+        return (f"Not compared: no default angle in {result['model']} was checked against {result['config']}. "
+                f"This is not a pass. {_why_nothing(result)}")
     counts = result["counts"]
     if counts["differ"]:
         return (
@@ -265,6 +262,21 @@ def summary(result: dict) -> str:
         f"The model's default pose ({result['model_source']}) and the config's default joint angles "
         f"({result['config_source']}) agree within {TOLERANCE:g} on all {counts['compared']} joints compared."
     )
+
+
+def _why_nothing(result: dict) -> str:
+    if result["refusal"]:
+        return result["refusal"]
+    if result["model_source"] is None:
+        return (
+            f"{result['model']} states no default pose (a URDF has no field for one), so no angle was compared. "
+            f"The config sets {len(result['joints'])} of the URDF's moving joints."
+        )
+    if result["ambiguous"] or result["not_a_number"]:
+        return "Its values are not numbers the check can read, or more than one key matches a joint (see below)."
+    if result["config_only"]:
+        return "No joint name in the config matches a joint in the model (see below)."
+    return f"{result['config']} sets no joint angle ({result['config_source']})."
 
 
 def _num(value: float | None) -> str:

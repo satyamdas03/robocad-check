@@ -243,7 +243,8 @@ def test_value_asset_that_is_not_a_layer_inside_the_repo_is_not_refused(tmp_path
     code, data = run_repo(tmp_path, repo)
     entry = next(f for f in data["files"] if f["path"] == "tex_stage.usda")
     assert entry["status"] == "checked"
-    assert code in (0, 1)  # checked, not refused as unsafe
+    assert not entry["note"]  # read, not refused as unsafe
+    assert code == 2  # the stage has no physics, so nothing in it was checked
 
 
 def test_the_package_and_action_carry_no_issue_number_or_mass_figure_for_7938():

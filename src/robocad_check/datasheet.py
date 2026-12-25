@@ -12,6 +12,9 @@ Checks:
   A spec joint that is not in the URDF fails.
 * ``reach``: the farthest leaf-link origin from the root link origin, sampled over the joint limits by
   forward kinematics (deterministic seed), against the spec reach (tolerance 10%).
+* ``payload`` (only when the spec gives ``payload_kg``): with that mass at the origin of ``payload_link``, a link the
+  spec names, can every joint hold the arm in its worst pose? A shortfall is a question (info), never a
+  fail: makers often rate a payload for less than full reach.
 
 Exit codes match the CLI: 0 no failing row, 1 a failing row, 2 the spec or URDF cannot be read.
 """
@@ -90,6 +93,8 @@ def load_spec(path: Path) -> dict:
         "robot": robot,
         "total_mass_kg": _value(data.get("total_mass_kg"), "total_mass_kg"),
         "reach_m": _value(data.get("reach_m"), "reach_m"),
+        "payload_kg": _value(data.get("payload_kg"), "payload_kg"),
+        "payload_link": data.get("payload_link"),
         "joints": {},
     }
     joints = data.get("joints") or {}
@@ -281,13 +286,17 @@ def check(urdf_path: Path, spec_path: Path, *, samples: int = 5000, seed: int = 
     rows.append(_mass_row(model, spec))
     rows.append(_limits_row(model, spec))
     rows.append(_reach_row(model, spec, samples, seed))
+    if spec["payload_kg"] is not None:
+        rows.append(_payload_row(urdf_path, spec))
     statuses = {r["status"] for r in rows}
     if "error" in statuses:
         code = 2
     elif "fail" in statuses:
         code = 1
-    else:
+    elif statuses & {"pass", "info"}:
         code = 0
+    else:
+        code = 2  # every row skipped: nothing was compared (0.1.28; it used to be 0)
     return {"robot": spec["robot"], "checks": rows, "exit_code": code}
 
 
@@ -353,3 +362,28 @@ def _reach_row(model: Model, spec: dict, samples: int, seed: int) -> dict:
         f"sampled forward-kinematics reach {reach:.3f} m; cited {value:g} m ({off * 100:.1f}% apart, tolerance 10%).",
         {"sampled_m": round(reach, 6), "cited_m": value, "source": source, "samples": samples},
     )
+
+
+def _payload_row(urdf_path: Path, spec: dict) -> dict:
+    from robocad_check import hold_limit
+
+    value, source, link = spec["payload_kg"]["value"], spec["payload_kg"]["source"], spec["payload_link"]
+    if not isinstance(link, str) or not link:
+        return _row("payload", "skipped", "payload_kg is given but not payload_link, the URDF link that carries it")
+    try:
+        tree = hold_limit.read(urdf_path)
+        if link not in tree.mass:
+            return _row("payload", "fail", f"payload_link {link} is not a link in the URDF")
+        measured = {**hold_limit.judge(tree, {link: value}), "payload_kg": value, "link": link, "source": source}
+    except hold_limit.OutOfTime:
+        return _row("payload", "skipped", "the search for the worst pose did not finish in its time budget")
+    except ValueError as exc:
+        return _row("payload", "skipped", f"the links and joints are not one tree ({exc})")
+    if not measured["judged"]:
+        return _row("payload", "skipped", "no joint has a limit this check can use", measured)
+    if not measured["over"]:
+        return _row("payload", "pass", f"{measured['judged']} joint(s) can hold the arm with {value:g} kg at {link} in every pose.", measured)
+    row = _row("payload", "info", f"With {value:g} kg at {link}, in the worst pose (stretched out), {hold_limit.said(measured['over'])}. "
+               "Is the payload rated for less than full reach, or is a limit too low?", measured)
+    row["question"] = True
+    return row

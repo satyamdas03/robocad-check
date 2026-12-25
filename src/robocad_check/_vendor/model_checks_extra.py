@@ -40,6 +40,9 @@ REPEAT_SIZE_SPREAD = 2.0
 LIMIT_TOL = 1e-9
 MASS_RATIO_MAX = 100.0
 COM_BOX_SLACK = 0.10  # fraction of the diagonal, as com_outside uses
+AXIS_FACTOR = 3.0  # per-axis bound about the CoM (0.1.28): fail from 3x; a simplified visual mesh can make the box small, and at 2x
+# 2,500 public files gave borderline hits (2.0 to 2.6x) on sensor frames, grip inserts and hands
+AXES = ("x", "y", "z")
 
 
 # ------------------------------------------------------------------------------------------------
@@ -242,10 +245,68 @@ def _moving_children(model: RobotModel) -> list[str]:
     return seen
 
 
-def check_inertia_too_large(model: RobotModel, diagonals: dict[str, float] | None, boxes: dict[str, tuple] | None) -> CheckResult:
-    threshold = {"rule": "largest diagonal inertia term <= 1.1 x mass x (bounding-box diagonal)^2", "source": "physical bound: no body inside its box exceeds m x d^2"}
+def _axis_bound(link, low, high) -> list[float] | None:
+    """Per axis, the most inertia any body inside the box [low, high] with its CoM at ``c`` can have
+    about that CoM: Ixx <= m ((hi_y - c_y)(c_y - lo_y) + (hi_z - c_z)(c_z - lo_z)), the same per axis
+    (the variance of a mass spread on [lo, hi] with mean c is at most (hi - c)(c - lo)). None when
+    the CoM is outside the box."""
+    com = tuple(link.com_m) if len(link.com_m) == 3 else (0.0, 0.0, 0.0)
+    if any(com[i] < low[i] or com[i] > high[i] for i in range(3)):
+        return None
+    spread = [(high[i] - com[i]) * (com[i] - low[i]) for i in range(3)]
+    m = link.mass_kg
+    return [m * (spread[1] + spread[2]), m * (spread[0] + spread[2]), m * (spread[0] + spread[1])]
+
+
+def _frame_explains(link, bound: list[float]) -> bool:
+    """The tensor fits the bound on every axis once the parallel-axis term for the stated CoM is
+    removed: it was likely written about the link origin, which ``inertia_frame`` reports."""
+    m = link.mass_kg
+    dx, dy, dz = tuple(link.com_m) if len(link.com_m) == 3 else (0.0, 0.0, 0.0)
+    ixx, iyy, izz = link.inertia_diag
+    corrected = [ixx - m * (dy * dy + dz * dz), iyy - m * (dx * dx + dz * dz), izz - m * (dx * dx + dy * dy)]
+    return all(0.0 < corrected[i] <= bound[i] for i in range(3))
+
+
+def _arm_base(model: RobotModel) -> str | None:
+    """The root link when it carries exactly one moving joint, on itself or on links welded to it: the
+    base of a single arm, normally bolted down, where its inertia does nothing (SO-100: 1 kg and 0.01
+    on every axis, 24 Dec 2026). A legged or wheeled body carries several."""
+    children = {joint.child for joint in model.joints}
+    roots = [name for name in model.links if name not in children]
+    if len(roots) != 1:
+        return None
+    group, grew = {roots[0]}, True
+    while grew:
+        welded = {joint.child for joint in model.joints if joint.kind == "fixed" and joint.parent in group} - group
+        group |= welded
+        grew = bool(welded)
+    carried = [joint for joint in model.joints if joint.kind != "fixed" and joint.parent in group]
+    return roots[0] if len(carried) == 1 else None
+
+
+def check_inertia_too_large(
+    model: RobotModel,
+    diagonals: dict[str, float] | None,
+    boxes: dict[str, tuple] | None,
+    axis_links: set[str] | frozenset[str] | None = None,
+) -> CheckResult:
+    """``axis_links`` (URDF, 0.1.28): links whose box is trusted and whose inertial is not rotated, so
+    the exact per-axis bound about the CoM also applies (LAAS Bolt body, 21 Dec 2026: a tensor copied
+    from a larger robot, 4.4x over that bound and under the m x d^2 one)."""
+    threshold = {
+        "rule": "largest diagonal inertia term <= 1.1 x mass x (bounding-box diagonal)^2; on URDF links that are the root or moved by a non-fixed joint, "
+                f"with an unrotated inertial and a measured size, each diagonal term < {AXIS_FACTOR:g} x the per-axis bound about the CoM, unless the tensor fits once taken about the CoM (inertia_frame); that bound only warns on the base of a single arm",
+        "source": "physical bounds: no body inside its box exceeds m x d^2, nor m x (hi - c)(c - lo) summed over the two other axes",
+    }
     diagonals = diagonals or {}
     boxes = boxes or {}
+    axis_links = axis_links or frozenset()
+    if axis_links:  # only links that move on their own: the root, or the child of a joint that is not fixed
+        children = {joint.child for joint in model.joints}
+        moving = {joint.child for joint in model.joints if joint.kind != "fixed"}
+        axis_links = frozenset(name for name in axis_links if name in moving or name not in children)
+    arm_base = _arm_base(model) if axis_links else None
     examined = 0
     too_large: list[dict] = []
     skipped_com: list[str] = []
@@ -265,9 +326,23 @@ def check_inertia_too_large(model: RobotModel, diagonals: dict[str, float] | Non
         ratio = largest / bound
         if ratio > BOUND_FACTOR:
             too_large.append({"link": name, "largest_kg_m2": largest, "bound_kg_m2": bound, "ratio": ratio})
+            continue
+        if name not in axis_links or name not in boxes:
+            continue
+        axis = _axis_bound(link, boxes[name][0], boxes[name][1])
+        if axis is None or _frame_explains(link, axis):
+            continue
+        ratios = [link.inertia_diag[i] / axis[i] if axis[i] > 0.0 else 0.0 for i in range(3)]
+        worst = max(range(3), key=lambda i: ratios[i])
+        if ratios[worst] >= AXIS_FACTOR:
+            too_large.append({"link": name, "largest_kg_m2": link.inertia_diag[worst], "bound_kg_m2": axis[worst],
+                              "ratio": ratios[worst], "axis": AXES[worst], "bound": "per_axis",
+                              **({"arm_base": True} if name == arm_base else {})})
     measured = {"examined": examined, "too_large": too_large, "skipped_com_outside": skipped_com}
     if examined == 0:
         return _result("inertia_too_large", "skipped", measured, threshold, "No link had both a positive mass and a known size, so the inertia bound was not checked.")
+    if too_large and all(item.get("arm_base") for item in too_large):
+        return _result("inertia_too_large", "warn", measured, threshold, f"The base link {too_large[0]['link']} carries more inertia than any body of that size and mass can have, often a placeholder. It does nothing while the base is bolted down; recompute it from the CAD solid if the arm rides on something that moves.")
     if too_large:
         return _result("inertia_too_large", "fail", measured, threshold, f"{len(too_large)} link(s) carry more inertia than any body of that size and mass can have, often a copied placeholder; recompute it from the CAD solid.")
     return _result("inertia_too_large", "pass", measured, threshold, "Every examined link's inertia fits its size and mass.")
@@ -370,6 +445,7 @@ def run_extra(
     diagonals: dict[str, float] | None = None,
     boxes: dict[str, tuple] | None = None,
     starts: dict[str, float] | None = None,
+    axis_links: set[str] | frozenset[str] | None = None,
 ) -> list[CheckResult]:
     if model.parse_error:
         return [
@@ -377,7 +453,7 @@ def run_extra(
             for check_id in ORDER
         ]
     return [
-        check_inertia_too_large(model, diagonals, boxes),
+        check_inertia_too_large(model, diagonals, boxes, axis_links),
         check_inertia_repeated(model, diagonals),
         check_inertial_missing(model),
         check_rest_outside_limits(model, starts),
@@ -417,6 +493,35 @@ def size_boxes(
     return joined, diagonals
 
 
+def axis_ready_links(path: str | Path, mesh_boxes: dict[str, tuple] | None) -> frozenset[str]:
+    """URDF links the per-axis bound may judge: an ``<inertial>`` whose origin has no rotation, and
+    every visual mesh measured (a mesh that was not found would leave the box too small)."""
+    try:
+        tree = ET.parse(str(path)).getroot()
+    except Exception:
+        return frozenset()
+    mesh_boxes = mesh_boxes or {}
+    ready = set()
+    for link in tree.findall("link"):
+        name = link.get("name") or ""
+        inertial = link.find("inertial")
+        if inertial is None:
+            continue
+        origin = inertial.find("origin")
+        rpy = (origin.get("rpy") if origin is not None else None) or "0 0 0"
+        try:
+            if any(float(v) != 0.0 for v in rpy.split()):
+                continue
+        except ValueError:
+            continue
+        if link.find("visual") is None:
+            continue
+        if any(v.find("geometry/mesh") is not None for v in link.findall("visual")) and name not in mesh_boxes:
+            continue
+        ready.add(name)
+    return frozenset(ready)
+
+
 def checks_extra(
     path: str | Path,
     *,
@@ -432,7 +537,8 @@ def checks_extra(
     model = load_mjcf(path) if is_mjcf else load_urdf(path)
     joined, diagonals = size_boxes(path, mesh_diagonals=mesh_diagonals, mesh_boxes=mesh_boxes)
     boxes = {name: (box[0], box[1], diagonals[name]) for name, box in joined.items()}
-    results = run_extra(model, diagonals=diagonals, boxes=boxes, starts=start_values(path))
+    axis = None if is_mjcf else axis_ready_links(path, mesh_boxes)
+    results = run_extra(model, diagonals=diagonals, boxes=boxes, starts=start_values(path), axis_links=axis)
     return [
         {"id": r.id, "status": r.status, "measured": r.measured, "threshold": r.threshold, "explanation": r.explanation}
         for r in results

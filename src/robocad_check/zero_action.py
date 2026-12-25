@@ -26,7 +26,7 @@ With ``--model`` the MJCF keyframe (else qpos0) is a third column, so the report
 disagrees. Per joint: wrapper target, training reference, difference (wrapper minus training). Joints on
 one side only are named. The check says where they differ, not which is right.
 
-Exit codes: 0 no difference (refusals included); 1 at least one difference; 2 bad usage or an unreadable
+Exit codes: 0 no difference, with at least one joint compared; 1 at least one difference; 2 nothing compared (0.1.28), bad usage or an unreadable
 file.
 """
 from __future__ import annotations
@@ -293,7 +293,7 @@ def check(targets: Path, config: Path, *, model: Path | None = None, order: Path
         "joints": [], "targets_only": [], "config_only": [], "model_only": [], "ambiguous": [], "not_a_number": [],
         "notes": list(wrapper["notes"]), "lines": wrapper["lines"],
         "refusal": reference["refusal"] or (model_side or {}).get("refusal"),
-        "counts": {"compared": 0, "differ": 0}, "model_differ": 0, "exit_code": 0,
+        "counts": {"compared": 0, "differ": 0}, "model_differ": 0, "exit_code": 2,
     }
     if result["refusal"]:
         return result
@@ -334,7 +334,7 @@ def check(targets: Path, config: Path, *, model: Path | None = None, order: Path
         result["counts"]["differ"] += int(row["differs"])
         result["model_differ"] += int(bool(pairs["wrapper_vs_model"] or pairs["training_vs_model"]))
         result["joints"].append(row)
-    result["exit_code"] = 1 if result["counts"]["differ"] or result["model_differ"] else 0
+    result["exit_code"] = 1 if result["counts"]["differ"] or result["model_differ"] else (0 if result["counts"]["compared"] else 2)
     return result
 
 
@@ -355,9 +355,15 @@ def which(pairs: dict) -> str:
 
 
 def summary(result: dict) -> str:
-    if result["refusal"]:
-        return result["refusal"]
     counts = result["counts"]
+    if not counts["compared"]:
+        if result["refusal"]:
+            why = result["refusal"]
+        elif result["ambiguous"] or result["not_a_number"]:
+            why = "The training values are not numbers the check can read, or more than one key matches a joint."
+        else:
+            why = "No joint is named in both files."
+        return f"Not compared: no target in {result['targets']} was checked against {result['config']}. This is not a pass. {why}"
     head = (f"At zero action, the wrapper's targets ({result['targets']}, {result['source']}) and the training reference "
             f"({result['config_source']}) differ on {counts['differ']} of {counts['compared']} joints compared")
     if result["model"]:
@@ -402,7 +408,7 @@ def row(result: dict) -> dict:
     info when nothing could be compared."""
     flagged = [r for r in result["joints"] if r["differs"] or any(r["pairs"].values())]
     if result["refusal"]:
-        status, explanation = "info", result["refusal"]
+        status, explanation = "info", summary(result)
     elif flagged:
         status = "warn"
         shown = "; ".join(f"{r['joint']} wrapper {_num(r['wrapper'])} vs training {_num(r['training'])}"
@@ -413,7 +419,7 @@ def row(result: dict) -> dict:
     elif result["counts"]["compared"]:
         status, explanation = "pass", summary(result)
     else:
-        status, explanation = "info", summary(result) + " No joint could be compared."
+        status, explanation = "info", summary(result)
     locations = ([{"kind": "joint", "name": r["joint"], "line": result["lines"].get(r["joint"], 1)} for r in flagged]
                  or [{"kind": "file", "name": "", "line": 1}])
     return {

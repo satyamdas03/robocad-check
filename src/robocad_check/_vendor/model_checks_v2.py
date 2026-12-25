@@ -1255,6 +1255,8 @@ def checks(
     # A URDF / MJCF pair that compiles: urdf_vs_mjcf judges each tensor in its link frame (gaps).
     if compare_path is not None and is_mjcf(path) != is_mjcf(compare_path) and not gaps.mjcf_missing_meshes(path) and not gaps.mjcf_missing_meshes(compare_path):
         rows = [gaps.compiled_compare_row(row, path, compare_path) if row["id"] == "urdf_vs_mjcf" else row for row in rows]
+    elif compare_path is not None and is_mjcf(path) == is_mjcf(compare_path):
+        rows = [gaps.same_format_row(row, path, compare_path) if row["id"] == "urdf_vs_mjcf" else row for row in rows]
     extra_rows = extra.checks_extra(path, mesh_diagonals=extra_mesh_diagonals, mesh_boxes=extra_mesh_boxes)
     if any(row["id"] == "inertia_too_large" and row["status"] == "fail" for row in extra_rows):
         frames = inertia_frames(path)

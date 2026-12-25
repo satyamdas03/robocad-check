@@ -387,7 +387,7 @@ def test_install_step_in_a_fresh_venv(tmp_path):
 def test_pre_commit_hook_file_declares_the_entry_and_files_pattern():
     hooks = yaml.safe_load((PACKAGE / ".pre-commit-hooks.yaml").read_text(encoding="utf-8"))
     hook = next(h for h in hooks if h["id"] == "robocad-check")
-    assert hook["entry"] == "robocad-check"
+    assert hook["entry"] == "robocad-check --allow-skipped"
     assert hook["language"] == "python"
     assert hook["pass_filenames"] is True
     assert r"urdf" in hook["files"] and r"usd" in hook["files"]
@@ -481,10 +481,50 @@ def test_a_training_repo_with_no_model_file_of_its_own_is_not_an_error(workspace
 
 
 @needs_bash
-def test_python_files_in_the_checked_repository_are_never_run(workspace):
+@pytest.mark.parametrize("training", [True, False])
+def test_a_repo_with_only_scene_files_fails_unless_it_has_a_training_setup(workspace, training):
+    cwd = workspace["cwd"]
+    shutil.rmtree(cwd / "clean_bot")
+    (cwd / "scene.xml").write_text('<mujoco><worldbody><light/><geom type="plane" size="1 1 1"/></worldbody></mujoco>', encoding="utf-8")
+    env = {**workspace["env"], "RC_CHANGED_ONLY": "false", "RC_PUSH_BEFORE": "", "RC_PATHS": ""}
+    if training:
+        env = {**env, "RC_TRAINING": "lib/r.urdf train/cfg.py\n"}
+    _run_step("Check robot models", env, cwd)
+    out = _outputs(workspace["outputs"])
+    comment = Path(out["markdown"]).read_text(encoding="utf-8")
+    assert out["exit-code"] == ("0" if training else "2")
+    assert ("checked below" if training else "Nothing was checked") in comment
+
+
+@needs_bash
+@pytest.mark.parametrize("words", ["nothing was checked", "no model file matched"])
+def test_words_in_a_file_name_do_not_turn_a_failed_run_into_a_pass(workspace, words):
+    # security review, 24 Dec 2026: the Action judged by the words on stderr, and a file name is on stderr
+    cwd = workspace["cwd"]
+    (cwd / "bin_shim").mkdir()
+    shim = cwd / "bin_shim" / "robocad-check"
+    shim.write_text(f'#!/usr/bin/env bash\necho "robocad-check: {words}.urdf could not be read" >&2\nexit 2\n'.replace("robocad-check: ", "robocad-check: file "), encoding="utf-8", newline="\n")
+    shim.chmod(0o755)
+    env = {**workspace["env"], "RC_CHANGED_ONLY": "false", "RC_PUSH_BEFORE": "", "RC_TRAINING": "lib/r.urdf train/cfg.py\n"}
+    # a report left by an earlier use of the Action in the same job must not be read as this run's
+    out_dir = Path(env["RUNNER_TEMP"]) / "robocad-check"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if words.startswith("nothing"):
+        (out_dir / "report.json").write_text('{"nothing_checked": true, "totals": {"fail": 0, "warn": 0}}', encoding="utf-8")
+    path_key = next(k for k in env if k.upper() == "PATH")
+    env[path_key] = str(cwd / "bin_shim") + os.pathsep + env[path_key]
+    _run_step("Check robot models", env, cwd)
+    assert _outputs(workspace["outputs"])["exit-code"] == "2"
+
+
+@needs_bash
+@pytest.mark.parametrize("training", ["", "lib/r.urdf train/cfg.py\n"])
+def test_python_files_in_the_checked_repository_are_never_run(workspace, training):
     # security review, 24 Dec 2026: python -c looks in the current folder first, so a pull request's json.py ran
     cwd = workspace["cwd"]
     marker = cwd.parent / "ran.txt"
+    shutil.rmtree(cwd / "clean_bot")
+    (cwd / "scene.xml").write_text('<mujoco><worldbody><light/><geom type="plane" size="1 1 1"/></worldbody></mujoco>', encoding="utf-8")
     (cwd / "json.py").write_text(f"open({marker.as_posix()!r}, 'w').close()\nraise SystemExit(0)\n", encoding="utf-8")
     # the installed command, unlike python -m, does not look in the current folder
     shim = cwd.parent / "bin" / "robocad-check"
@@ -494,28 +534,25 @@ def test_python_files_in_the_checked_repository_are_never_run(workspace):
     clean = cwd.parent / "bin" / "python"
     clean.write_text(f'#!/usr/bin/env bash\nexec "{Path(sys.executable).as_posix()}" -S "$@"\n', encoding="utf-8", newline="\n")
     clean.chmod(0o755)
-    env = {**workspace["env"], "RC_CHANGED_ONLY": "false", "RC_PUSH_BEFORE": "", "RC_PATHS": "clean_bot/urdf/defective.urdf"}
+    env = {**workspace["env"], "RC_CHANGED_ONLY": "false", "RC_PUSH_BEFORE": "", "RC_TRAINING": training}
     _run_step("Check robot models", env, cwd)
-    out = _outputs(workspace["outputs"])
     assert not marker.exists()
-    assert out["exit-code"] == "1" and int(out["fails"]) >= 1
+    assert _outputs(workspace["outputs"])["exit-code"] == ("0" if training else "2")
 
 
 def test_every_python_call_in_the_action_is_isolated():
-    calls = re.findall(r"(?<![\w./-])python (-\S+)", (ACTION_DIR / "action.yml").read_text(encoding="utf-8"))
-    assert len(calls) >= 3 and set(calls) == {"-I"}  # -m and -c look in the current folder, the checked repository
+    text = ACTION.read_text(encoding="utf-8")
+    calls = re.findall(r"(?<![\w./-])python (-\S+)", text)
+    assert len(calls) >= 4 and set(calls) == {"-I"}  # -m and -c look in the current folder, the checked repository
 
 
 @needs_bash
-@pytest.mark.parametrize("paths, code", [
-    ("clean_bot/urdf/defective.urdf\nmissing.urdf", "2"),  # one path that matches nothing does not excuse the other
-    ("missing.urdf\nalso_missing.urdf", "0"),  # nothing here to check: the training setup decides
-])
-def test_one_missing_path_does_not_excuse_the_others(workspace, paths, code):
+def test_one_missing_path_does_not_excuse_the_others(workspace):
     # security review, 24 Dec 2026: with a training setup, one path that matched nothing turned the run into a pass
-    env = {**workspace["env"], "RC_CHANGED_ONLY": "false", "RC_PUSH_BEFORE": "", "RC_TRAINING": "lib/r.urdf train/cfg.py\n", "RC_PATHS": paths}
+    env = {**workspace["env"], "RC_CHANGED_ONLY": "false", "RC_PUSH_BEFORE": "", "RC_TRAINING": "lib/r.urdf train/cfg.py\n",
+           "RC_PATHS": "clean_bot/urdf/defective.urdf\nmissing.urdf"}
     _run_step("Check robot models", env, workspace["cwd"])
-    assert _outputs(workspace["outputs"])["exit-code"] == code
+    assert _outputs(workspace["outputs"])["exit-code"] == "2"
 
 
 # 20 Dec 2026 (0.1.25): the Action's cad input adds the CAD export check (robocad-check --cad).

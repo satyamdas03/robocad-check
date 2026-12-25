@@ -208,9 +208,18 @@ def _limits(m: dict, fmt: str) -> str | None:
         else:
             parts.append(f"{_plural(len(m['inverted']), 'joint')} with lower above upper")
     if m.get("missing") or m.get("unlimited"):
-        n = len(m.get("missing", [])) + len(m.get("unlimited", []))
-        parts.append(f"{_plural(n, 'joint')} with no stop turn past where the real joint stops, so a policy "
-                     "trained on it can learn poses the robot cannot reach")
+        names = [*m.get("missing", []), *m.get("unlimited", [])]
+        wheels = [j for j in names if isinstance(j, str) and "wheel" in j.lower()]
+        n = len(names) - len(wheels)
+        if n:
+            parts.append(f"{_plural(n, 'joint')} with no stop turn past where the real joint stops, so a policy "
+                         "trained on it can learn poses the robot cannot reach")
+        if wheels:  # a wheel has no stop (Upkie, 21 Dec 2026): only the URDF type is at issue
+            if fmt == "mjcf":
+                parts.append(f"{_plural(len(wheels), 'joint')} named as a wheel with no range, which is right for a wheel")
+            else:
+                parts.append(f"{_plural(len(wheels), 'joint')} named as a wheel with no limit: right for a wheel, but URDF "
+                             "requires a limit on a revolute joint, so write a wheel as continuous")
     if m.get("placeholder"):
         parts.append(f"{_plural(len(m['placeholder']), 'joint')} at +-3.1416, an exporter default rather "
                      "than the part's stop, so in simulation it turns past where the real joint stops")
@@ -240,6 +249,9 @@ def _inertia_too_large(m: dict, fmt: str) -> str | None:
     if not worst:
         return None
     r = worst["ratio"]
+    if worst.get("arm_base"):
+        return (f"{worst['link']}'s largest inertia is {_n(r)} times the most a solid of its mass and size can have. "
+                "Nothing changes while it is bolted down; on a moving base it resists turning that much more.")
     return (f"Worst: {worst['link']}'s largest inertia is {_n(r)} times the most a solid of its mass and size "
             f"can have, so the same torque turns it at least {_n(r)} times slower than the real part "
             "(angular acceleration = torque / inertia).")
@@ -406,6 +418,11 @@ def _config_limits(m: dict, fmt: str) -> str | None:
     if not diffs:
         return None
     rated = [(r, d) for d in diffs if (r := _ratio(d.get("model"), d.get("config"))) is not None]
+    if all(d.get("quantity") == "range" for d in diffs):
+        r, d = max(((_ratio(d.get("model"), d.get("config")) or 0.0, d) for d in diffs), key=lambda x: x[0])
+        unit = str(d.get("unit", ""))
+        return (f"The two robot files give different travel on {_plural(len(diffs), 'joint')}; the largest is {d.get('joint')} range "
+                f"{_n(d['model'])} vs {_n(d['config'])} {unit}, so a motion planned on one file can ask the other for a position it cannot reach.")
     head = f"The training config and the model differ on {_plural(len(diffs), 'value')}"
     if not rated:
         return head + ": what the policy learned on is not what the model gives it."
@@ -486,12 +503,12 @@ IMPACT: dict[str, str] = {
 
 def impact(row: dict[str, Any]) -> str | None:
     """What a fail or warn finding could cost: one of WASTED, HARDWARE, CARRY (None for unknown rows). A
-    training-config gap is HARDWARE when an effort or velocity differs, CARRY when only gains or armature do."""
+    training-config gap is HARDWARE when an effort, velocity or range differs, CARRY when only gains or armature do."""
     rid = str(row.get("id"))
     if rid == "config_limits":
         measured = row.get("measured") if isinstance(row.get("measured"), dict) else {}
         kinds = {str(d.get("quantity")) for d in measured.get("differ", []) if isinstance(d, dict)}
-        return HARDWARE if kinds & {"effort", "velocity", "peak"} or not kinds else CARRY
+        return HARDWARE if kinds & {"effort", "velocity", "peak", "range"} or not kinds else CARRY
     return IMPACT.get(rid)
 
 

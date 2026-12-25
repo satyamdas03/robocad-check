@@ -28,7 +28,7 @@ What one value means, and what is not written (each listed in the index with the
   more than one the effort is the tightest of them and setting one is not one change. Gains (kp, kv)
   are not written.
 
-Exit codes: 0 done (copies written, or none to write); 2 bad usage or an unreadable file.
+Exit codes: 0 done (copies written, or none to write); 2 nothing compared, bad usage or an unreadable file.
 """
 from __future__ import annotations
 
@@ -40,6 +40,7 @@ from xml.parsers import expat
 
 from defusedxml import ElementTree as DET
 
+from robocad_check import core
 from robocad_check._vendor import mjcf_reader
 from robocad_check._vendor import model_checks_gaps as gaps
 from robocad_check._vendor import model_checks_v2 as v2
@@ -307,6 +308,8 @@ def run(a: Path, b: Path, out: Path) -> dict:
     if out.exists() and any(out.iterdir()):
         raise UsageError(f"{out} is not empty; give a new or empty folder (copies never overwrite files)")
     items, info = plan(a, b)
+    if not core.pair_compared(info["rows"].values()):
+        raise UsageError(f"nothing was compared between {a.name} and {b.name}: no link or joint could be paired. No copy was written.")
     ka, kb = info["a_kind"], info["b_kind"]
     data = b.read_bytes()
     nodes = parse_nodes(data)

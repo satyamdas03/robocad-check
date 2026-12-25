@@ -48,7 +48,13 @@ named as ambiguous and not compared. Joints or keys on one side only are named, 
 Per joint and quantity: model value, config value, ratio (config / model). Values differ when the ratio
 is off 1 by more than ``TOLERANCE``.
 
-Exit codes: 0 no difference; 1 at least one difference; 2 bad usage or an unreadable file.
+Joint range (0.1.28), only where the user names two robot files: the total travel of each joint in both,
+since two files can put zero in different places. It differs when one is more than ``RANGE_TOLERANCE`` above
+the other. Names match exactly, or after dropping a trailing ``_joint``. Files are never paired automatically:
+two hardware versions of one robot differ for good reasons.
+
+Exit codes: 0 no difference; 1 at least one difference; 2 bad usage, an unreadable file, or nothing compared
+with one of the files given (0.1.28: an actuator ledger in a layout this does not read used to end in 0).
 """
 from __future__ import annotations
 
@@ -61,8 +67,11 @@ from pathlib import Path
 
 from robocad_check import default_pose, isaac_cfg, locate, pyread
 from robocad_check._vendor import mjcf_reader
+from robocad_check._vendor import model_checks_angle
 
 TOLERANCE = 0.005  # relative: configs round to a few digits
+RANGE_TOLERANCE = 0.25  # two robot files' joint travel: relative to the smaller
+FULL_TURN = 359.0  # degrees of travel a hinge has when its range is only a placeholder (+-pi, rounded)
 QUANTITIES = ("effort", "velocity", "armature", "stiffness", "damping")
 UNITS = {"effort": "N m (N for a slide joint)", "velocity": "rad/s (m/s for a slide joint)",
          "armature": "kg m^2 (kg for a slide joint): rotor inertia added to the joint",
@@ -130,6 +139,15 @@ class Side:
     driven: set = field(default_factory=set)  # MJCF: joints an actuator drives (a passive linkage joint is not expected in a config)
     timing: dict = field(default_factory=dict)  # MJCF: {"timestep", "set", "where"}; Python: {"dt", "decimation"} -> (value, where)
     asset_groups: dict = field(default_factory=dict)  # Python, before the split: group -> assets
+    ranges: dict = field(default_factory=dict)  # model files: joint -> Travel
+    unit_unknown: str = ""  # why this file's hinge ranges have no angle unit of their own
+
+
+@dataclass
+class Travel:
+    slide: bool
+    ends: tuple[float, float] | None  # rad, or m for a slide; None: the file sets no limit
+    where: str
 
 
 def quantity_of(name: str) -> str | None:
@@ -193,6 +211,8 @@ def _read_urdf(path: Path, shown: str) -> Side:
     for joint in model.actuated:
         side.joints.append(joint.name)
         line = index.find(locate.Target("joint", joint.name))
+        ends = None if joint.kind == "continuous" or joint.lower is None and joint.upper is None else (joint.lower or 0.0, joint.upper or 0.0)
+        side.ranges[joint.name] = Travel(joint.kind == "prismatic", ends, f"{shown}:{line}")
         for quantity, value in (("effort", joint.effort), ("velocity", joint.velocity)):
             if value is not None:
                 side.entries.append(Entry(quantity, joint.name, False, abs(value), f"limit {quantity}", line))
@@ -258,6 +278,17 @@ def _read_mjcf(path: Path, shown: str, allowed: Path | None = None) -> Side:
     if len(files) > 1:
         side.notes.append(f"{shown} includes {len(files) - 1} file(s), read as MuJoCo splices them: "
                           + ", ".join(finder.label(f) for f in files[1:]) + ".")
+    # A part with no <compiler> takes the angle unit of the file that includes it: read as degrees alone, its
+    # ranges would look 57 times too small (0.1.27, found on a published arm).
+    includers = [] if doc.compiler else model_checks_angle.radian_includers(path)
+    if includers:
+        side.notes.append(f'{shown} has no <compiler>; {", ".join(includers)} includes it and sets angle="radian", so its joint ranges are read as radians.')
+    elif model_checks_angle.range_units_doc(doc)["status"] in ("warn", "fail"):
+        looks = "its joint ranges look like radians, and MuJoCo reads them as degrees unless <compiler> sets angle=\"radian\""
+        if doc.compiler:
+            side.notes.append(f"{shown}: {looks}. Add it, or name the file that includes this one, if that is what you load.")
+        else:
+            side.unit_unknown = f"{shown} has no <compiler>: {looks} in the file that includes it. Name that file instead"
     where, line = finder.option()
     side.timing = {"timestep": doc.timestep, "set": doc.timestep_set, "integrator": doc.integrator, "eulerdamp": doc.eulerdamp,
                    "where": f"{where}:{line}" if doc.timestep_set else "no <option timestep>, MuJoCo's default"}
@@ -298,6 +329,8 @@ def _read_mjcf(path: Path, shown: str, allowed: Path | None = None) -> Side:
                 else:
                     side.unbounded[joint.name] = f"one <{act.tag}> actuator, no forcerange, so its torque is not capped"
             file_label, line = finder.find(joint.name)
+            unit = 180.0 / math.pi if includers and joint.type != "slide" else 1.0
+            side.ranges[joint.name] = Travel(joint.type == "slide", tuple(v * unit for v in joint.range) if joint.limited else None, f"{file_label}:{line}")
             side.entries.append(Entry("armature", joint.name, False, abs(joint.armature), "armature", line))
             if joint.armature_set:
                 side.where[(joint.name, "armature")] = f"{file_label}:{line} armature"
@@ -1171,10 +1204,11 @@ def _fill_from_robot_config(model: Side, side: Side) -> list[tuple[str, str]]:
 
 def check(model_path: Path, config_paths: list[Path], *, names: list[str] | None = None, root: Path | None = None,
           recorded: list[Path] | None = None, sim_dt: float | None = None, decimation: float | None = None,
-          mujoco_decimation: float | None = None) -> dict:
+          mujoco_decimation: float | None = None, ranges: bool = True) -> dict:
     """The per-joint table. ``names``: how to show each file (model first); default: the file names.
     ``root``: the repository a Python config's imports are followed in (None: not followed).
-    ``recorded``: JSON files of limits recorded in the user's own simulator."""
+    ``recorded``: JSON files of limits recorded in the user's own simulator. ``ranges``: compare joint travel
+    between two robot files; False in a folder scan, where the user did not name the pair."""
     paths = [Path(model_path), *map(Path, config_paths)]
     shown = names or [p.name for p in paths]
     recorded = [Path(p) for p in recorded or []]
@@ -1187,6 +1221,7 @@ def check(model_path: Path, config_paths: list[Path], *, names: list[str] | None
     model = read_model(paths[0], shown[0], allowed)
     reader = pyread.Reader(root)
     sides = []
+    by_file: list[tuple[str, Path, list[Side]]] = []  # what each file given yielded
     skipped: list[str] = []
     filled: dict[tuple[str, str], int] = {}  # (joint, quantity) the model takes from an mjlab robot config -> that column
     for path, label in zip(paths[1:], shown[1:]):
@@ -1203,12 +1238,17 @@ def check(model_path: Path, config_paths: list[Path], *, names: list[str] | None
             if side.scales:
                 _apply_safety(side, path, model, paths[0], root)
             sides.append(side)
+        by_file.append((label, path, found))
         if _is_mjlab_robot_config(path, paths[0]):
             filled.update({key: id(side) for side in found for key in _fill_from_robot_config(model, side)})
-    sides += [read_recorded(path, path.name) for path in recorded]
+    for path in recorded:
+        side = read_recorded(path, path.name)
+        sides.append(side)
+        by_file.append((path.name, path, [side]))
+    settled: set[int] = set()  # columns with at least one value held against the model's, or known to be the model's own
     result = {
         "model": shown[0], "config_files": list(shown[1:]), "recorded_files": [p.name for p in recorded], "tolerance": TOLERANCE,
-        "units": dict(UNITS), "notes": [*model.notes, *skipped], "columns": [], "joints": [], "curves": [],
+        "units": dict(UNITS), "notes": [*model.notes, *skipped], "columns": [], "joints": [], "curves": [], "ranges": [],
         "counts": {"compared": 0, "differ": 0}, "exit_code": 0,
     }
     rows: dict[tuple[str, str], dict] = {}
@@ -1220,6 +1260,13 @@ def check(model_path: Path, config_paths: list[Path], *, names: list[str] | None
         column = {"file": side.file, "source": side.source, "config": side.group, "kind": side.kind, "config_only": [], "model_only": {q: [] for q in QUANTITIES},
                   "ambiguous": [], "not_read": side.not_read, "notes": side.notes}
         result["curves"] += [dict(curve, file=side.file) for curve in side.curves]
+        if ranges and side.kind in ("urdf", "mjcf"):
+            found = _compare_ranges(model, side)
+            result["ranges"] += found
+            if any(r["differs"] is not None for r in found):
+                settled.add(id(side))
+            result["counts"]["compared"] += sum(1 for r in found if r["differs"] is not None)
+            result["counts"]["differ"] += sum(1 for r in found if r["differs"])
         clips: dict[str, float] = {}  # joint -> this column's effort (continuous clip), filled before the peak row
         for entry in side.entries:
             if not any(_matches(entry, joint) for joint in model.joints) and entry.key not in column["config_only"]:
@@ -1269,7 +1316,11 @@ def check(model_path: Path, config_paths: list[Path], *, names: list[str] | None
                                                         and (not model.driven or joint in model.driven)))
                       and not any(_matches_any(item.get("patterns") or [], joint) for item in side.not_read)):
                     column["model_only"][quantity].append(joint)
+                if cell["differs"] is not None or (cell["kind"] == "info" and (
+                        first.role == "safety_clip" or filled.get((joint, MODEL_QUANTITY[quantity])) == id(side))):
+                    settled.add(id(side))
                 rows[(joint, quantity)]["values"].append(cell)
+        column["compared"] = id(side) in settled
         result["columns"].append(column)
     result["joints"] = [row for row in rows.values()
                         if any(cell["config"] is not None or (cell["model"] is not None and row["quantity"] not in OPTIONAL)
@@ -1281,8 +1332,52 @@ def check(model_path: Path, config_paths: list[Path], *, names: list[str] | None
     if result["timing"].get("differs"):
         result["counts"]["differ"] += 1
     _mark_tuned(result, model)
-    result["exit_code"] = 1 if result["counts"]["differ"] else 0
+    result["not_compared"] = _not_compared(result, model, by_file, settled, bool(filled))
+    result["exit_code"] = 1 if result["counts"]["differ"] else (2 if result["not_compared"] else 0)
     return result
+
+
+def _not_compared(result: dict, model: Side, by_file: list, settled: set[int], robot_config: bool) -> list[dict]:
+    """The files given from which nothing was compared, each with the reason: never a silent all-clear."""
+    period = "differs" in result["timing"]  # the policy period was asked for and compared
+    out = []
+    for label, path, sides in by_file:
+        if any(id(side) in settled for side in sides):
+            continue
+        entries = [e for side in sides for e in side.entries]
+        if not entries and (settled or period) and read_timing(path, label):
+            continue  # gives the physics step or decimation
+        if not entries and robot_config and path.suffix.lower() == ".py":
+            continue  # an mjlab task config with no limit of its own: the robot config's apply (summary() says so)
+        if any(note.startswith(f"{label} loads ") for note in result["notes"]) and not sides:
+            why = f"it loads another robot file, not {result['model']}"
+        elif not model.joints:
+            why = f"no joint was found in {result['model']}"
+        elif sides and all(side.kind in ("urdf", "mjcf") for side in sides):
+            why = f"no joint has an effort, velocity or range stated in both it and {result['model']}"
+        elif entries and all(e.info for e in entries):
+            why = "it gives only a motor's peak torque, which is shown as info and not held against the robot file's effort"
+        elif not entries and any(side.not_read for side in sides):
+            why = "its values are unlimited or could not be read as numbers (see the 'Not read' lines)"
+        elif not entries:
+            why = f"no limit, armature or gain was found in {label} in a layout this command reads"
+        elif not any(_matches(e, joint) for e in entries for joint in model.joints):
+            names = list(dict.fromkeys(e.key for e in entries))
+            shown = ", ".join(names[:4]) + (f" and {len(names) - 4} more" if len(names) > 4 else "")
+            why = f"the names it gives values for ({shown}) match no joint in {result['model']}; it may use a layout this command does not read"
+        else:
+            why = f"{result['model']} states no value to compare with for the joints it names, or its keys disagree"
+        out.append({"file": label, "why": why})
+    return out
+
+
+def _not_compared_text(result: dict) -> str:
+    return "; ".join(f"{item['file']} ({item['why']})" for item in result.get("not_compared", []))
+
+
+def _compared_files(result: dict) -> str:
+    """The columns something was compared with, for a sentence that says they agree or differ."""
+    return ", ".join(c["file"] for c in result["columns"] if c.get("compared")) or ", ".join(c["file"] for c in result["columns"])
 
 
 TUNED_MIN = 4  # joints, with at least two different stiffnesses: fewer can follow the rule by chance
@@ -1305,6 +1400,8 @@ def _mark_tuned(result: dict, model: Side) -> None:
         return
     for column in result["columns"]:
         name = column["file"]
+        if any(r["differs"] for r in result["ranges"] if r["file"] == name):
+            continue
         cells = [(row["joint"], row["quantity"], cell) for row in result["joints"] for cell in row["values"] if cell["file"] == name]
         damping = {joint: cell for joint, quantity, cell in cells if quantity == "damping" and cell["differs"] is not None}
         stiffness = {joint: cell["config"] for joint, quantity, cell in cells
@@ -1335,6 +1432,56 @@ def _tuned_text(result: dict, item: dict) -> str:
             f"2 x sqrt(stiffness) on every joint (the critical-damping rule for a unit mass), {result['model']} holds "
             f"{_num(item['model_value'])} on every joint, and nothing else that was compared differs. If it is not on purpose, a policy "
             "trained with one damping meets another.")
+
+
+def _short(name: str) -> str:
+    return re.sub(r"_joint$", "", name.lower())
+
+
+def _compare_ranges(model: Side, side: Side) -> list[dict]:
+    """One dict per joint both robot files have. ``differs`` is None, with ``why``, where travel cannot be compared."""
+    def by_short(names) -> dict[str, list[str]]:
+        table: dict[str, list[str]] = {}
+        for name in names:
+            table.setdefault(_short(name), []).append(name)
+        return table
+
+    ours, theirs = by_short(model.ranges), by_short(side.ranges)
+    out = []
+    for joint, here in model.ranges.items():
+        other = joint if joint in side.ranges else None
+        if other is None:
+            short = _short(joint)
+            if len(ours[short]) != 1 or len(theirs.get(short, [])) != 1:
+                continue
+            other = theirs[short][0]
+        there = side.ranges[other]
+        scale = 1000.0 if here.slide else 180.0 / math.pi
+        item = {"joint": joint, "other_joint": other, "file": side.file, "unit": "mm" if here.slide else "deg",
+                "model": None, "other": None, "model_travel": None, "other_travel": None, "ratio": None, "differs": None,
+                "model_where": here.where, "where": there.where}
+        out.append(item)
+        if here.slide != there.slide:
+            item["why"] = "one file has a slide joint, the other a hinge"
+            continue
+        for key, travel in (("model", here), ("other", there)):
+            if travel.ends is not None:
+                item[key] = [travel.ends[0] * scale, travel.ends[1] * scale]
+                item[f"{key}_travel"] = item[key][1] - item[key][0]
+        spans = (item["model_travel"], item["other_travel"])
+        if None in spans:
+            item["why"] = "neither file sets a limit" if spans == (None, None) else f"{model.file if spans[0] is None else side.file} sets no limit"
+        elif not here.slide and (model.unit_unknown or side.unit_unknown):
+            item["why"] = model.unit_unknown or side.unit_unknown
+        elif min(spans) <= 0:
+            item["why"] = f"{model.file if spans[0] <= 0 else side.file} has 0 travel or less"
+        elif not here.slide and max(spans) >= FULL_TURN:
+            files = [file for file, span in zip((model.file, side.file), spans) if span >= FULL_TURN]
+            item["why"] = f"a full turn or more in {' and '.join(files)}, so no real limit there"
+        else:
+            item["ratio"] = spans[1] / spans[0]
+            item["differs"] = max(spans) / min(spans) > 1.0 + RANGE_TOLERANCE + 1e-9
+    return out
 
 
 def _timing(model: Side, configs: list[tuple[Path, str]], sim_dt, decimation, mujoco_decimation) -> dict:
@@ -1396,6 +1543,11 @@ def differences(result: dict) -> list[dict]:
          "ratio": cell["ratio"], "file": cell["file"], "where": cell["where"], "model_where": cell["model_where"],
          **({"unbounded": cell["unbounded"]} if cell.get("unbounded") else {})}
         for row in result["joints"] for cell in row["values"] if cell["differs"]
+    ] + [
+        {"joint": r["joint"], "quantity": "range", "role": None, "model": r["model_travel"], "config": r["other_travel"], "ratio": r["ratio"],
+         "file": r["file"], "where": r["where"], "model_where": r["model_where"], "unit": r["unit"], "other_joint": r["other_joint"],
+         "model_range": r["model"], "config_range": r["other"]}
+        for r in result.get("ranges", []) if r["differs"]
     ]
 
 
@@ -1504,7 +1656,9 @@ def _what(quantity: str, role: str | None) -> str:
 
 
 def _subject(result: dict) -> str:
-    stated = {r["quantity"] for r in result["joints"]}
+    stated = {r["quantity"] for r in result["joints"] if any(cell["config"] is not None for cell in r["values"])}
+    if any(r["differs"] is not None for r in result.get("ranges", [])):
+        return "Joint values" if stated else "Joint ranges"
     if stated & set(GAINS):
         return "Limits, armature and gains" if "armature" in stated else "Limits and gains"
     return "Limits and armature" if "armature" in stated else "Limits"
@@ -1512,16 +1666,19 @@ def _subject(result: dict) -> str:
 
 def summary(result: dict) -> str:
     counts = result["counts"]
-    files = ", ".join(c["file"] for c in result["columns"])
+    files = _compared_files(result)
+    if result.get("not_compared") and not counts["compared"] and not counts["differ"]:
+        return f"Not compared: no joint limit in {result['model']} was checked against {_not_compared_text(result)}. This is not a pass."
     if counts["differ"]:
         return (f"{_subject(result)} in {result['model']} and {files} differ on {counts['differ']} of {counts['compared']} joint values "
                 "compared. This says where they differ, not which is right.")
     if counts["compared"]:
+        ranged = f" (joint travel within {RANGE_TOLERANCE:.0%})" if any(r["differs"] is False for r in result.get("ranges", [])) else ""
         tuned = counts.get("tuned", 0)
         if tuned:
-            return (f"{_subject(result)} in {result['model']} and {files} agree within {TOLERANCE:.1%} on {counts['compared'] - tuned} of "
+            return (f"{_subject(result)} in {result['model']} and {files} agree within {TOLERANCE:.1%}{ranged} on {counts['compared'] - tuned} of "
                     f"{counts['compared']} joint values compared; the other {tuned} are damping that looks tuned on purpose, shown as info.")
-        return f"{_subject(result)} in {result['model']} and {files} agree within {TOLERANCE:.1%} on all {counts['compared']} joint values compared."
+        return f"{_subject(result)} in {result['model']} and {files} agree within {TOLERANCE:.1%}{ranged} on all {counts['compared']} joint values compared."
     info = sum(1 for row in result["joints"] for cell in row["values"] if cell.get("kind") == "info" and cell["config"] is not None)
     robot = result.get("robot_config")
     if robot:
@@ -1535,8 +1692,34 @@ def summary(result: dict) -> str:
     return f"No joint limit could be compared between {result['model']} and {files}."
 
 
+def _ends(ends: list[float], unit: str) -> str:
+    low, high = (f"{round(v, 1) + 0.0:.10g}" for v in ends)
+    return f"{low} to {high} {unit} ({round(ends[1] - ends[0], 1):.10g} of travel)"
+
+
+def _range_lines(result: dict) -> list[str]:
+    out = []
+    for r in result.get("ranges", []):
+        other = r["file"] + (f" {r['other_joint']}" if r["other_joint"] != r["joint"] else "")
+        if r["differs"] is None:
+            out.append(f"  {'-':<8}{r['joint']} range: not compared with {other} ({r['why']})")
+            continue
+        out.append(f"  {'differs' if r['differs'] else 'same':<8}{r['joint']} range: {result['model']} {_ends(r['model'], r['unit'])}, "
+                   f"{other} {_ends(r['other'], r['unit'])} ({r['where']})")
+    for file in dict.fromkeys(r["file"] for r in result.get("ranges", []) if r["differs"]):
+        mine = [r for r in result["ranges"] if r["file"] == file and r["differs"] is not None]
+        out.append(f"Range: {sum(r['differs'] for r in mine)} of {len(mine)} joints have travel more than {RANGE_TOLERANCE:.0%} apart in "
+                   f"{result['model']} and {file}. Are these the same hardware version? A policy or plan made on the wider one can ask "
+                   "the other for a position it cannot reach.")
+    if any(r["other_joint"] != r["joint"] for r in result.get("ranges", [])):
+        out.append("Range: some names were matched after dropping a trailing _joint; every other value needs the same name in both files.")
+    return out
+
+
 def lines(result: dict) -> list[str]:
     out = [summary(result)]
+    if result.get("not_compared") and not out[0].startswith("Not compared"):
+        out.append(f"Not compared: {_not_compared_text(result)}. Nothing in this result covers it.")
     for note in result["notes"]:
         out.append(f"Note: {note}")
     for column in result["columns"]:
@@ -1575,6 +1758,7 @@ def lines(result: dict) -> list[str]:
                            f"is {_num(coarse)})")
             out.append(f"  {mark:<8}{row['joint']} {_what(row['quantity'], cell.get('role'))}: {result['model']} {stated}, "
                        f"{cell['file']} {_num(cell['config'])}{where}{ratio}{rounded}")
+    out += _range_lines(result)
     info_roles = {cell.get("role") for row in result["joints"] for cell in row["values"] if cell.get("kind") == "info"}
     if ROLES["peak"] in info_roles:
         out.append("info rows: a DC motor's peak torque (saturation_effort) is shown, not counted: a peak above the clip is by design.")
@@ -1624,17 +1808,20 @@ def lines(result: dict) -> list[str]:
 # The row in a model report (--limits-config)
 
 ROW_RULE = {
-    "rule": "per-joint effort and velocity limits (and armature and drive stiffness and damping, where a config states them) in the robot file and each --limits-config agree within 0.5%",
+    "rule": "per-joint effort and velocity limits (and armature and drive stiffness and damping, where a config states them) in the robot file and each --limits-config agree within 0.5%; between two robot files, joint travel within 25%",
     "source": "robocad-check limits (it says where they differ, not which is right)",
 }
 
 
 def row(result: dict) -> dict:
     diffs = differences(result)
-    files = ", ".join(c["file"] for c in result["columns"])
+    files = _compared_files(result)
     counts = result["counts"]
     if diffs:
-        shown = "; ".join(f"{d['joint']} {_what(d['quantity'], d.get('role'))} {_num(d['model'])} here vs {_num(d['config'])} ({d['where']})"
+        def shown_value(d: dict, key: str) -> str:
+            return f"{d[key]:.1f} {d['unit']}" if d["quantity"] == "range" else _num(d[key])
+
+        shown = "; ".join(f"{d['joint']} {_what(d['quantity'], d.get('role'))} {shown_value(d, 'model')} here vs {shown_value(d, 'config')} ({d['where']})"
                           for d in diffs[:6])
         more = f"; and {len(diffs) - 6} more" if len(diffs) > 6 else ""
         status = "warn"
@@ -1648,7 +1835,10 @@ def row(result: dict) -> dict:
         explanation = f"Joint limits agree with {files} within {TOLERANCE:.1%} on all {counts['compared']} values compared."
     else:
         status = "info"
+        files = files or ", ".join(result["config_files"])
         explanation = f"No joint limit could be compared with {files}: no joint name or key matched, or no value was stated on both sides."
+    if result.get("not_compared"):
+        explanation += f" Not compared: {_not_compared_text(result)}."
     return {
         "id": "config_limits",
         "status": status,
@@ -1657,6 +1847,7 @@ def row(result: dict) -> dict:
             "columns": [c["file"] for c in result["columns"]],
             "config_names": {c["file"]: c["config"] for c in result["columns"] if c.get("config")},
             "compared": counts["compared"],
+            **({"not_compared": result["not_compared"]} if result.get("not_compared") else {}),
             **({"tuned": [{"file": item["file"], "quantity": item["quantity"], "joint": joint} for item in result["tuned"] for joint in item["joints"]]}
                if result.get("tuned") else {}),
             "differ": diffs,

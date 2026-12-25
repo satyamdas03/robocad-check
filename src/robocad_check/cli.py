@@ -34,6 +34,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("paths", nargs="*", help="files, folders or globs relative to --root (default: the whole root)")
     parser.add_argument("--root", default=".", help="repository root; output paths are relative to it (default: .)")
     parser.add_argument("--mesh-root", action="append", default=[], help="extra folder to search for meshes (repeatable)")
+    parser.add_argument("--allow-skipped", action="store_true", help="exit 0 when no matched file had anything to check, instead of 2 (for a commit hook, which passes only the files you changed)")
     parser.add_argument("--exclude", action="append", default=[], help="glob of root-relative paths to leave out (repeatable)")
     parser.add_argument("--changed-since", default=None, metavar="REF", help="only models changed since REF, or whose meshes changed")
     parser.add_argument("--fail-on", choices=("fail", "warn", "never"), default="fail", help="lowest row status that fails the run (default: fail)")
@@ -151,7 +152,7 @@ def check_cfg_main(argv: list[str]) -> int:
 
 def datasheet_main(argv: list[str]) -> int:
     """``robocad-check datasheet ROBOT.urdf SPEC.json``: a URDF against one cited maker-spec file."""
-    parser = argparse.ArgumentParser(prog="robocad-check datasheet", description="Check a URDF against a cited maker-spec file (mass, joint limits, reach).")
+    parser = argparse.ArgumentParser(prog="robocad-check datasheet", description="Check a URDF against a cited maker-spec file (mass, joint limits, reach, and a rated payload).")
     parser.add_argument("urdf")
     parser.add_argument("spec")
     parser.add_argument("--json", dest="json_out", default=None, metavar="PATH", help="write the rows as JSON here")
@@ -161,6 +162,8 @@ def datasheet_main(argv: list[str]) -> int:
     if args.json_out:
         _write(args.json_out, json.dumps(result, indent=2, default=str) + "\n")
     if not args.quiet:
+        if result["exit_code"] == 2 and {row["status"] for row in result["checks"]} == {"skipped"}:
+            print(f"Not compared: no value in {Path(args.urdf).name} was checked against {Path(args.spec).name}, which cites none that applies. This is not a pass.")
         print(f"robot {result['robot'] or '?'}")
         for row in result["checks"]:
             print(f"{row['status']:<7} {row['id']:<12} {row['explanation']}")
@@ -315,7 +318,7 @@ def one_change_main(argv: list[str]) -> int:
 
 
 def limits_main(argv: list[str]) -> int:
-    """``robocad-check limits MODEL CONFIG [CONFIG...]``: per-joint effort and velocity limits, robot file vs training configs."""
+    """``robocad-check limits MODEL CONFIG [CONFIG...]``: per-joint effort and velocity limits, robot file vs training configs (and joint travel, robot file vs robot file)."""
     parser = argparse.ArgumentParser(
         prog="robocad-check limits",
         description=(
@@ -481,6 +484,39 @@ def _run_fixers(fixers: dict, files: list, root: Path, mesh_roots: list[Path], f
     return sentences
 
 
+def _had_a_verdict(item) -> bool:
+    """True when some check judged this file. Reading it is not one: a USD stage with no physics reads fine and
+    every check on it is skipped."""
+    return any(row.get("status") in ("fail", "warn") or (row.get("status") == "pass" and row.get("id") not in ("parse", "xml_strict"))
+               for row in item.rows)
+
+
+def _nothing_done(files: list, every: list, compare: str | None, limits_configs: list[tuple[str, str]], allow_skipped: bool) -> list[str]:
+    """What this run was asked to check or compare and did not, one sentence each: never a silent pass (0.1.28).
+    ``files``: the files judged; ``every``: each file matched, so a change that touches no model is still a pass. ``limits_configs``:
+    (as given, root-relative)."""
+    if any(item.status == "error" for item in files):
+        return []  # said per file, and exit 2 already: ``files``, the ones judged, set the exit code
+    checked = [item for item in every if item.status == "checked" and _had_a_verdict(item)]
+    if not checked:
+        if allow_skipped:
+            return []
+        first = next((item for item in every if item.status == "error"), every[0])
+        why = first.note.rstrip(".") or "it states no mass, inertia or joint to check"
+        return [f"nothing was checked: none of the {len(every)} file(s) matched had anything to check ({first.path}: {why})."]
+    out = []
+    if compare and not any(core.pair_compared(item.rows) for item in checked):
+        out.append(f"--compare {compare}: nothing was compared: no link or joint of the two files could be paired.")
+    for given, name in limits_configs:
+        used = False
+        for row in (row for item in checked for row in item.rows if row.get("id") == "config_limits"):
+            measured = row.get("measured") or {}
+            used = used or ("compared" in measured and name not in {skip["file"] for skip in measured.get("not_compared", [])})
+        if not used:
+            out.append(f"--limits-config {given}: nothing was compared: no limit in it could be held against a model file.")
+    return out
+
+
 def _compare_path(text: str, root: Path, mesh_roots: list[Path], candidates: list[Path]) -> tuple[Path | None, str]:
     """The --compare file, or the reason it cannot be used. It must sit inside --root (it comes from
     the same pull request as the model), be a URDF or MJCF, and pair with exactly one model file."""
@@ -595,13 +631,14 @@ def main(argv: list[str] | None = None) -> int:
         if problem:
             print(f"robocad-check: --compare {args.compare}: {problem}", file=sys.stderr)
             return 2
-    limits_configs = []
+    limits_configs, limits_given = [], []
     for text in args.limits_config:
         config, problem = _limits_config_path(text, root)
         if problem:
             print(f"robocad-check: --limits-config {text}: {problem}", file=sys.stderr)
             return 2
         limits_configs.append(config)
+        limits_given.append((text, core.rel(config, root)))
     walk = None
     if args.entry:
         try:
@@ -635,9 +672,18 @@ def main(argv: list[str] | None = None) -> int:
         code = 1
     else:
         code = 0
+    undone = _nothing_done(files, every, args.compare, limits_given, args.allow_skipped)
+    # for the Action, which must not judge by the words on stderr: a file name is on stderr too
+    nothing_checked = any(text.startswith("nothing was checked: ") for text in undone) and all(item.status != "error" for item in every)
+    if undone:
+        code = code or 2
+        said = " ".join(text[0].upper() + text[1:] for text in undone) + " This is not a pass."
+        selection["note"] = f"{selection['note']} {said}".strip()
+        for text in undone:
+            print(f"robocad-check: {text}", file=sys.stderr)
 
     engine_info = {"mode": engine.MODE, "sha256": core.engine_hashes()}
-    _write(args.json_out, report.dumps(report.to_json(files, exit_code=code, fail_on=args.fail_on, selection=selection, engine=engine_info, baseline=baseline_info,
+    _write(args.json_out, report.dumps(report.to_json(files, nothing_checked=nothing_checked, exit_code=code, fail_on=args.fail_on, selection=selection, engine=engine_info, baseline=baseline_info,
                                                       training_path=walk.summary() if walk is not None else None)))
     _write(args.sarif, report.dumps(report.to_sarif(every, uri_prefix="/".join(parts))))
     _write(args.junit, report.to_junit(files, fail_on=args.fail_on))
@@ -659,6 +705,8 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"  {row['status']:<5} {row['id']:<20} {row.get('explanation', '')} [{where}]")
                     if row.get("cost"):
                         print(f"  {'':<5} {'cost':<20} {row['cost']}")
+                elif row.get("question"):
+                    print(f"  question, not counted: {row['id']}: {row.get('explanation', '')}")
             for sentence in fix_sentences.get(item.path, []):
                 print(f"  fix   {sentence}")
         if selection["note"]:

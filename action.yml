@@ -202,6 +202,7 @@ runs:
         fi
         read -r -a paths <<< "$(printf '%s' "$RC_PATHS" | tr '\n' ' ')"
         asked=${#paths[@]}; [ "$asked" -gt 0 ] || asked=1  # no path given: the whole folder
+        rm -f "$out/report.json" "$out/results.sarif" "$out/summary.md" "$out/junit.xml"  # never read an earlier run's report as this one's
         code=0
         robocad-check "${args[@]}" -- "${paths[@]}" 2> "$out/stderr.txt" || code=$?
         cat "$out/stderr.txt" >&2
@@ -210,6 +211,11 @@ runs:
           # nothing to check here, and the training setup is checked in the next step.
           code=0
           printf '%s\n## RoboCAD model check\n\n**No robot model files in this repository;** the training setup is checked below.\n' '<!-- robocad-check -->' > "$out/summary.md"
+        fi
+        if [ "$code" = 2 ] && [ -n "$(printf '%s' "${RC_TRAINING:-}" | tr -d '[:space:]')" ] && python -I -c "import json,sys; sys.exit(json.load(open(sys.argv[1], encoding='utf-8')).get('nothing_checked') is not True)" "$out/report.json" 2>/dev/null; then
+          # Only scene or macro files here: the training setup, checked in the next step, decides.
+          code=0
+          printf '%s\n## RoboCAD model check\n\n**No robot model file here could be checked on its own (all were skipped);** the training setup is checked below.\n' '<!-- robocad-check -->' > "$out/summary.md"
         fi
         if [ -f "$out/summary.md" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then cat "$out/summary.md" >> "$GITHUB_STEP_SUMMARY"; fi
         counts=$(python -I -c "import json,sys; t=json.load(open(sys.argv[1]))['totals']; print(t['fail'], t['warn'])" "$out/report.json" 2>/dev/null || echo "0 0")

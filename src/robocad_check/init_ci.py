@@ -127,7 +127,7 @@ def main(argv: list[str], run_check) -> int:
         code = run_check(["--root", str(root), "--write-baseline", str(base), "--fail-on", "never", "-q"]
                          + (["--cad"] if args.cad else []))
         if code == 2 or not base.is_file():
-            print("robocad-check init-ci: could not write the baseline (a file could not be checked); nothing else written.",
+            print("robocad-check init-ci: could not write the baseline (a file could not be checked, or there was nothing to check); nothing else written.",
                   file=__import__("sys").stderr)
             return 2
     target.parent.mkdir(parents=True, exist_ok=True)

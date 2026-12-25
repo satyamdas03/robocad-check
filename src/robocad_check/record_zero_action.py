@@ -28,6 +28,8 @@ def write(names, targets, path) -> Path:
     """Write ``{"joint_names": [...], "targets": [...]}``. ``targets`` may be any sequence of numbers (a
     list, a NumPy array, a CPU tensor's ``.tolist()``)."""
     names = [str(n) for n in names]
+    if not names:
+        raise ValueError("no joint names were given, so there is nothing to record")
     values = [float(v) for v in list(targets)]
     if len(names) != len(values):
         raise ValueError(f"{len(values)} targets and {len(names)} joint names")

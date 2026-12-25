@@ -1,4 +1,4 @@
-"""Two MJCF rows that need the compiled model and a few simulated steps, so they run only on the command
+"""MJCF rows that need the compiled model and a few simulated steps, so they run only on the command
 line (the browser checker does not run MuJoCo).
 
 ``contact_at_rest``: the pose MuJoCo starts from (each ``<key>``, or ``qpos0`` when the file has none) has
@@ -19,6 +19,9 @@ Calibration (13 Dec 2026, 368 MJCFs, 313 compiled; 275 of them MuJoCo Menagerie)
 files, none in Menagerie (a stand key with both soles 66 mm in the floor, a z1 scene key that starts 12 free
 objects 155 mm in the floor, retargeting scenes that start the feet inside boxes), info on 20 (11 Menagerie: deep contacts such
 as go1/go2 home calves 18 mm that throw nothing); servo_chatter info on 15 (14 Menagerie: panda, fr3, rby1).
+
+``pose_hold`` (how far each joint sags under gravity) is the third row; see ``pose_hold.py``.
+``load_over_limit`` (``hold_limit.py``) and ``gain_below_limit`` (``gain_reach.py``) read the compiled model too.
 """
 from __future__ import annotations
 
@@ -50,8 +53,11 @@ def _row(row_id: str, status: str, explanation: str, measured: dict, rule: str) 
 
 
 def skipped_rows(why: str) -> list[dict]:
+    from robocad_check import gain_reach, hold_limit, pose_hold
+
     note = f"Not judged: {why}"
-    return [_row(CONTACT_ID, "skipped", note, {}, CONTACT_RULE), _row(CHATTER_ID, "skipped", note, {}, CHATTER_RULE)]
+    return [_row(CONTACT_ID, "skipped", note, {}, CONTACT_RULE), _row(CHATTER_ID, "skipped", note, {}, CHATTER_RULE), pose_hold.skipped_row(note),
+            hold_limit.skipped_row(note), gain_reach.skipped_row(note)]
 
 
 def _servos(m, mujoco) -> list[tuple[int, int]]:
@@ -250,7 +256,7 @@ def rows(path: str | Path) -> list[dict]:
 
 
 def simulate(path: str | Path) -> list[dict]:
-    """Both rows for the MJCF at ``path``; skipped when MuJoCo is missing or the file does not compile."""
+    """Every simulated row for the MJCF at ``path``; skipped when MuJoCo is missing or the file does not compile."""
     try:
         import mujoco
     except ImportError:
@@ -267,4 +273,15 @@ def simulate(path: str | Path) -> list[dict]:
             row_id = CONTACT_ID if build is contact_row else CHATTER_ID
             out.append(_row(row_id, "skipped", f"Not judged: the simulation failed ({type(exc).__name__}: {exc}).", {},
                             CONTACT_RULE if build is contact_row else CHATTER_RULE))
+    from robocad_check import gain_reach, hold_limit, pose_hold
+
+    try:
+        out.append(pose_hold.hold_row(Path(path), m, mujoco))
+    except Exception as exc:
+        out.append(pose_hold.skipped_row(f"Not judged: the simulation failed ({type(exc).__name__}: {exc})."))
+    for build, module in ((hold_limit.mjcf_row, hold_limit), (gain_reach.row, gain_reach)):
+        try:
+            out.append(build(m, mujoco))
+        except Exception as exc:
+            out.append(module.skipped_row(f"Not judged: the check failed ({type(exc).__name__}: {exc})."))
     return out

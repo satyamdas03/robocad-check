@@ -32,7 +32,7 @@ from pathlib import Path
 from defusedxml import ElementTree as ET
 from defusedxml.ElementTree import ParseError
 
-from robocad_check import dynamics, engine, locate, meshes, numberscan, xmlstrict
+from robocad_check import dynamics, engine, hold_limit, locate, meshes, numberscan, pose_hold, solids, xmlstrict
 
 DEFAULT_PATTERNS = ("**/*.urdf", "**/*.xml", "**/*.mjcf", "**/*.xacro", "**/*.usd", "**/*.usda", "**/*.usdc", "**/*.usdz")
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".tox", ".mypy_cache", ".pytest_cache"}
@@ -182,6 +182,15 @@ def root_tag(path: Path) -> str | None:
             return element.tag
     except Exception:
         pass
+    if (codec := unread_encoding(path)) is not None:
+        # GB2312, Shift_JIS...: expat cannot decode it, MuJoCo ignores the declaration and loads the file.
+        try:
+            text = path.read_bytes().decode(codec, errors="replace")
+        except LookupError:  # a name nobody knows
+            text = path.read_bytes().decode("latin-1")
+        text = re.sub(r"<!--.*?-->|<[?!][^>]*>", "", text, flags=re.S)
+        found = re.search(r"<([A-Za-z_:][-\w:.]*)", text)
+        return found.group(1) if found else None
     # A comment nested in a comment above the root stops a strict read before it; MuJoCo reads past it.
     fixed = xmlstrict._lenient_file(path)
     if fixed is None:
@@ -189,6 +198,23 @@ def root_tag(path: Path) -> str | None:
     try:
         for _event, element in ET.iterparse(io.BytesIO(fixed[0]), events=("start",)):
             return element.tag
+    except Exception:
+        return None
+    return None
+
+
+def unread_encoding(path: Path) -> str | None:
+    """The encoding the XML declaration names when Python's XML reader has no decoder for it (it knows
+    UTF-8, UTF-16 and the one-byte encodings), or None."""
+    with path.open("rb") as handle:
+        named = re.match(rb"\s*<\?xml[^>]*?encoding\s*=\s*[\"']([-\w.:]+)[\"']", handle.read(256))
+    if named is None:
+        return None
+    name = named.group(1).decode("ascii", errors="replace")
+    try:
+        ET.fromstring(f'<?xml version="1.0" encoding="{name}"?><r/>'.encode("ascii"))
+    except (ValueError, LookupError):  # "multi-byte encodings are not supported", "unknown encoding"
+        return name
     except Exception:
         return None
     return None
@@ -283,11 +309,22 @@ def _cad_rows(path: Path, root: Path, report: FileReport) -> list[dict]:
     return _attach_lines(_scrub(rows, root), source, "urdf")
 
 
+def pair_compared(rows) -> bool:
+    """True when a URDF / MJCF pair compare held at least one link or joint value of one file against the other."""
+    for row in rows:
+        measured = row.get("measured") or {}
+        if row.get("status") != "skipped" and (
+                (row.get("id") == "urdf_vs_mjcf" and (measured.get("compared_links") or measured.get("differences")))
+                or (row.get("id") == "urdf_vs_mjcf_joints" and measured.get("compared"))):
+            return True
+    return False
+
+
 def _limits_row(path: Path, root: Path, configs: list[Path], fmt: str) -> dict:
     from robocad_check import limits
 
     try:
-        result = limits.check(path, configs, names=[rel(path, root), *(rel(c, root) for c in configs)], root=root)
+        result = limits.check(path, configs, names=[rel(path, root), *(rel(c, root) for c in configs)], root=root, ranges=False)
         row = limits.row(result)
     except Exception as exc:  # an unreadable config is said in the row, not raised
         row = {"id": "config_limits", "status": "info", "measured": {"configs": [rel(c, root) for c in configs]},
@@ -675,6 +712,9 @@ def _mjcf_tree(main: Path, root: Path, bases: list[Path], out: dict[str, str]) -
             out[label] = Unreadable(f"line {line}: {str(exc).split(':', 1)[0]}", path, line)
             return
         except Exception as exc:
+            if unread_encoding(path) is not None:
+                out[label] = encoding_problem(path)
+                return
             out[label] = f"file could not be screened ({type(exc).__name__}); MuJoCo not run"
             return
         files.append((path, tree))
@@ -727,6 +767,12 @@ def _skip_when_unparsed(rows: list[dict]) -> list[dict]:
     return out
 
 
+def own_urdf_rows(text: str, resolved: dict[str, Path]) -> list[dict]:
+    """The rows only the command line gives for a URDF: ``pose_hold`` (0.1.28: says it was not judged), ``load_over_limit`` and
+    ``mesh_inside_out`` over the visual meshes that were found."""
+    return [pose_hold.urdf_row(), hold_limit.urdf_row(text), solids.row(resolved)]
+
+
 def _bad_number_report(v2, path: Path, root: Path, shown: str, fmt: str, found: list, source: str,
                        extra_rows: list[dict], note: str, compare: Path | None) -> FileReport:
     """A URDF with a value that is not a number (``upper="0。611"``) cannot be loaded, so it is reported
@@ -734,7 +780,7 @@ def _bad_number_report(v2, path: Path, root: Path, shown: str, fmt: str, found: 
     The engine gives the full row list for a file that does not parse; its parse row is replaced."""
     parse = numberscan.parse_row(found)
     template = v2.checks_expanded(path, "", compare_path=compare)
-    rows = [parse if row.get("id") == "parse" else row for row in template] + extra_rows
+    rows = [parse if row.get("id") == "parse" else row for row in template] + extra_rows + own_urdf_rows("", {})
     rows = _attach_lines(_skip_when_unparsed(_scrub(rows, root)), source, "urdf")
     for row in rows:  # _attach_lines does not know the bad value's line; the scan does
         if row.get("id") == "parse":
@@ -775,10 +821,17 @@ def _check_urdf(path: Path, root: Path, mesh_roots: list[Path], shown: str, comp
         if info.rejected:
             rows.append(unsafe_row(info.rejected))
         rows += strict_rows([path], root, URDF_LOADER)
+        rows += own_urdf_rows(text, info.resolved)
     except Exception as exc:
         return FileReport(shown, "urdf", "error", f"checks crashed: {type(exc).__name__}: {exc}")
     note = _join(note, lfs_note(info.resolved.values(), root))
-    return FileReport(shown, "urdf", "checked", note, _attach_lines(_skip_when_unparsed(_scrub(rows, root)), text, "urdf"))
+    if is_utf16(path):
+        rows = [{**row, "status": "fail"} if row.get("id") == "parse" else row for row in rows]
+    rows = _attach_lines(_skip_when_unparsed(_scrub(rows, root)), text, "urdf")
+    parse = next((i for i, row in enumerate(rows) if row.get("id") == "parse" and row.get("status") == "fail"), None)
+    if parse is not None and (bad := encoding_problem(path)) is not None:
+        rows[parse] = _scrub([unreadable_row(bad, path, root)], root)[0]
+    return FileReport(shown, "urdf", "checked", note, rows)
 
 
 # One file walk per root per run: the xacro files of a folder share it.
@@ -975,6 +1028,8 @@ def _check_xacro(path: Path, root: Path, mesh_roots: list[Path], shown: str, com
         return FileReport(shown, "xacro", "error", f"Not expanded, so not checked: {exc.reason}")
     if shown in candidates and shown not in entries:
         return FileReport(shown, "xacro", "skipped", "Included by another xacro file, so not checked on its own.")
+    if not_utf8(path) is not None:  # xacro opens the file as UTF-8 text, whatever its XML declaration says
+        return FileReport(shown, "xacro", "checked", "Not expanded: the file is not UTF-8.", [unreadable_row(encoding_problem(path), path, root)])
     try:
         expanded = xe.expand_files(drop, shown)
     except xe.XacroRefused as exc:
@@ -1014,6 +1069,7 @@ def _check_xacro(path: Path, root: Path, mesh_roots: list[Path], shown: str, com
         rows = _deliberate_scale(v2, xe, drop, shown, path, rows, info, getattr(expanded, "sources", []))
         if info.rejected:
             rows.append(unsafe_row(info.rejected))
+        rows += own_urdf_rows(expanded.urdf, info.resolved)
     except Exception as exc:
         return FileReport(shown, "xacro", "error", f"checks crashed: {type(exc).__name__}: {exc}")
     source = path.read_text(encoding="utf-8", errors="replace")
@@ -1249,6 +1305,10 @@ def _check_mjcf(path: Path, root: Path, mesh_roots: list[Path], shown: str, comp
     tree = _mjcf_tree(path, root, [root, *mesh_roots], {})
     screened = [source for source, _tree in tree]
     strict = strict_rows(screened or [path], root, MJCF_LOADER)
+    wide = next((source for source in screened or [path] if is_utf16(source)), None)
+    if wide is not None:
+        note = "MuJoCo was not run: the file, or one it includes, is saved as UTF-16."
+        return FileReport(shown, "mjcf", "checked", note, _unreadable_rows(encoding_problem(wide), path, root, strict))
     missing = [ref for ref, why in rejected.items() if why == INCLUDE_MISSING]
     if missing and len(missing) == len(rejected):
         # Not a path outside the repository: an include that is not where the file says (InstinctMJ
@@ -1278,7 +1338,9 @@ def _check_mjcf(path: Path, root: Path, mesh_roots: list[Path], shown: str, comp
         # (``../meshes``) as far as the repository root that mjcf_unsafe_paths screened against.
         rows = v2.checks(path, compare_path=compare, root=root) if _takes_root(v2) else v2.checks(path, compare_path=compare)
         rows = mujoco_version_rows([*rows, *strict])
-        rows += dynamics.rows(path)  # 0.1.12: contact_at_rest, servo_chatter (simulated, command line only)
+        # Command line only. 0.1.12: contact_at_rest, servo_chatter; 0.1.28: pose_hold, load_over_limit, gain_below_limit, mesh_inside_out.
+        rows += dynamics.rows(path)
+        rows.append(solids.row({rel(file, root): file for file in _mjcf_mesh_files(screened or [path], root)}))
     except UnicodeDecodeError:
         # A name MuJoCo holds as bytes that are not UTF-8 (an ISO-8859-1 file): MuJoCo loads it, its Python names do not read.
         why = next((bad for source in screened or [path] if (bad := not_utf8(source)) is not None), Unreadable("a name is not UTF-8", path, 1))
@@ -1359,14 +1421,33 @@ def not_utf8(path: Path) -> Unreadable | None:
     return None
 
 
+def is_utf16(path: Path) -> bool:
+    """The file starts with a UTF-16 byte order mark. Python's XML reader takes it, MuJoCo does not."""
+    with path.open("rb") as handle:
+        return handle.read(2) in (b"\xff\xfe", b"\xfe\xff")
+
+
+def encoding_problem(path: Path) -> Unreadable | None:
+    """Why the text encoding of ``path`` stops Python's XML reader, or None."""
+    if is_utf16(path):
+        return Unreadable("line 1: it is saved as UTF-16", path, 1)
+    bad = not_utf8(path)
+    if bad is None and (name := unread_encoding(path)) is not None:
+        bad = Unreadable(f"line 1: it declares the encoding {name}, which Python's XML reader does not know", path, 1)
+    return bad
+
+
 def unreadable_row(why: Unreadable, main: Path, root: Path) -> dict:
     """The ``parse`` fail for a file that cannot be read, naming the file when it is an included one."""
     name = rel(why.path, root)
-    bad = not_utf8(why.path)
+    bad = encoding_problem(why.path)
     reason = str(bad or why)
     line = (bad or why).line
-    fix = ("Save it as UTF-8. MuJoCo may still load it, but its Python names, dm_control and other strict readers stop there."
+    fix = ("Save it as UTF-8. MuJoCo cannot load it as it is (in Windows PowerShell 5.1, '>' writes UTF-16)." if is_utf16(why.path) else
+           "Save it as UTF-8. MuJoCo may still load it, but its Python names, dm_control and other strict readers stop there."
            if bad else "A strict XML reader stops there; fix it and run the check again.")
+    if bad and why.path.suffix.lower() == ".xacro":
+        fix = "Save it as UTF-8. On Linux xacro stops there, whatever encoding the file declares."
     row = {
         "id": "parse",
         "status": "fail",

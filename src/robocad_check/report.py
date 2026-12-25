@@ -59,7 +59,7 @@ def totals(files) -> dict:
 
 
 def to_json(files, *, exit_code: int, fail_on: str, selection: dict, engine: dict, baseline: dict | None = None,
-            training_path: dict | None = None) -> dict:
+            training_path: dict | None = None, nothing_checked: bool = False) -> dict:
     out = {
         "tool": "robocad-check",
         "version": __version__,
@@ -68,6 +68,7 @@ def to_json(files, *, exit_code: int, fail_on: str, selection: dict, engine: dic
         "selection": selection,
         "totals": totals(files),
         "exit_code": exit_code,
+        "nothing_checked": nothing_checked,
         "files": [
             {"path": f.path, "format": f.format, "status": f.status, "note": f.note, "checks": f.rows,
              **({"training_path": f.training_path} if getattr(f, "training_path", "") else {})}
@@ -88,6 +89,8 @@ def to_markdown(files, *, exit_code: int, fail_on: str, selection: dict, baselin
         verdict = {0: "No blocking findings.", 1: f"Findings at or above `{fail_on}`.", 2: "Some files could not be checked."}[exit_code]
     else:
         verdict = {0: "No new blocking findings.", 1: f"New findings at or above `{fail_on}`.", 2: "Some files could not be checked."}[exit_code]
+    if exit_code == 2 and not any(report.status == "error" for report in files):
+        verdict = "Something this run was asked to check was not checked." if t["files_checked"] else "Nothing was checked."
     lines.append(
         f"**{t['files_checked']} file(s) checked: {t['fail']} fail, {t['warn']} warn, {t['pass']} pass, "
         f"{t['skipped']} could not run.** {verdict}"
@@ -125,6 +128,9 @@ def to_markdown(files, *, exit_code: int, fail_on: str, selection: dict, baselin
                 lines.append(f"| {status} | {_code(row['id'])} | {found} | {where} |")
         else:
             lines.append("No fail or warn rows.")
+        for row in report.rows:
+            if row.get("question"):
+                lines += ["", f"**Question, not counted:** {_code(row['id'])}: {_text(row.get('explanation', ''))}"]
         skipped = [row["id"] for row in report.rows if row.get("status") == "skipped"]
         lines.append("")
         lines.append(f"{report.count('pass')} passed" + (f"; could not run: {', '.join(_code(s) for s in skipped)}" if skipped else "") + ".")
@@ -250,6 +256,8 @@ def to_junit(files, *, fail_on: str) -> str:
             elif status == "skipped":
                 ElementTree.SubElement(element, "skipped", message=_xml(f"could not run: {row.get('explanation', '')}", 500))
                 counts["skipped"] += 1
+            elif status == "info" and row.get("explanation"):
+                ElementTree.SubElement(element, "system-out").text = _xml(f"info, not counted: {row['explanation']}")
         for key, value in counts.items():
             suite.set(key, str(value))
             grand[key] += value
@@ -266,7 +274,7 @@ def dumps(data: dict) -> str:
 def training_markdown(row: dict, model: str, configs: list[str], exit_code: int) -> str:
     """One Markdown section for a ``limits`` run (robot file vs training configs), for the PR comment."""
     files = ", ".join(_code(str(c), 200) for c in configs)
-    verdict = {0: "Nothing counts as a mismatch." if row.get("status") == "info" and (row.get("measured") or {}).get("tuned") else "Nothing differs.", 1: "The training setup differs from the robot file."}.get(exit_code, "Not compared.")
+    verdict = {0: "Nothing counts as a mismatch." if row.get("status") == "info" and (row.get("measured") or {}).get("tuned") else "Nothing differs.", 1: "The training setup differs from the robot file."}.get(exit_code, "Not every file was compared." if (row.get("measured") or {}).get("compared") else "Not compared.")
     lines = ["", f"### Training setup: {_code(str(model), 200)} vs {files}", "", f"**{verdict}**"]
     if row.get("status") in ICON:
         found = _text(row.get("explanation", ""))

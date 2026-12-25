@@ -67,6 +67,8 @@ def write(names, path, *, effort=None, velocity=None, source: str = "") -> Path:
     numbers (a list, a NumPy array, a CPU tensor's ``.tolist()``). An unlimited joint (inf) is written as
     null and not compared."""
     names = [str(n) for n in names]
+    if not names:
+        raise ValueError("no joint names were given, so there is nothing to record")
     if effort is None and velocity is None:
         raise ValueError("give effort or velocity limits (or both)")
     data: dict = {"joint_names": names}

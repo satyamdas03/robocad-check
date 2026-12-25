@@ -1326,12 +1326,36 @@ def compiled_compare_row(row: dict, path: str | Path, compare_path: str | Path) 
     if lumped is not None:
         result = _result(lumped["id"], lumped["status"], lumped["measured"], lumped["threshold"], lumped["explanation"])
     else:
+        # the name-only rule: with no link named in both files it would "agree" on nothing (24 Dec 2026)
         result = check_urdf_vs_mjcf_tensors(urdf, urdf_t, mjcf, mjcf_t)
+        common = len(set(urdf.links) & set(mjcf.links))
+        counted = {**result.measured, "compared_links": common}
+        if common:
+            result = _result(result.id, result.status, counted, result.threshold, result.explanation)
+        else:
+            result = _result(result.id, "skipped", counted, result.threshold, "No link is named in both files, so no comparison ran.")
     measured = dict(result.measured)
     # compared as JSON (a tuple and a list of the same numbers are the same finding), as the site compares
     if result.status != row["status"] or json.dumps(result.measured) != json.dumps(row["measured"]):
         measured["tier1_status"] = row["status"]
     return {"id": result.id, "status": result.status, "measured": measured, "threshold": result.threshold, "explanation": result.explanation}
+
+
+def same_format_row(row: dict, path: str | Path, compare_path: str | Path) -> dict:
+    """The frozen ``urdf_vs_mjcf`` row when both files are URDF, or both MJCF: it holds links of one name against
+    each other. The row says how many there were; with none it is skipped, where the frozen rule says they agree
+    (24 Dec 2026: two URDFs with no link in common passed)."""
+    if row["status"] == "skipped":
+        return row
+    load = load_mjcf if _is_mjcf(path) else load_urdf
+    common = len(set(load(path).links) & set(load(compare_path).links))
+    if not common:
+        status, text = "skipped", "No link is named in both files, so no comparison ran."
+    elif row["measured"].get("differences"):
+        status, text = row["status"], f"The two files disagree above 2% on the {common} link(s) named in both."
+    else:
+        status, text = row["status"], f"The two files agree within 2% on the {common} link(s) named in both."
+    return {**row, "status": status, "measured": {**row["measured"], "compared_links": common}, "explanation": text}
 
 
 def check_urdf_vs_stated_mjcf(urdf: RobotModel, mjcf: RobotModel, not_checked: dict[str, str], urdf_t: dict | None = None, mjcf_t: dict | None = None) -> CheckResult:
