@@ -32,7 +32,7 @@ from pathlib import Path
 from defusedxml import ElementTree as ET
 from defusedxml.ElementTree import ParseError
 
-from robocad_check import dynamics, engine, hold_limit, locate, meshes, numberscan, pose_hold, solids, xmlstrict
+from robocad_check import com_on_joint, dynamics, engine, hold_limit, locate, meshes, numberscan, pose_hold, solids, xmlstrict
 
 DEFAULT_PATTERNS = ("**/*.urdf", "**/*.xml", "**/*.mjcf", "**/*.xacro", "**/*.usd", "**/*.usda", "**/*.usdc", "**/*.usdz")
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".tox", ".mypy_cache", ".pytest_cache"}
@@ -768,9 +768,9 @@ def _skip_when_unparsed(rows: list[dict]) -> list[dict]:
 
 
 def own_urdf_rows(text: str, resolved: dict[str, Path]) -> list[dict]:
-    """The rows only the command line gives for a URDF: ``pose_hold`` (0.1.28: says it was not judged), ``load_over_limit`` and
-    ``mesh_inside_out`` over the visual meshes that were found."""
-    return [pose_hold.urdf_row(), hold_limit.urdf_row(text), solids.row(resolved)]
+    """The rows only the command line gives for a URDF: ``pose_hold`` (0.1.28: says it was not judged), ``load_over_limit``,
+    ``com_on_joint`` and ``mesh_inside_out`` over the visual meshes that were found."""
+    return [pose_hold.urdf_row(), hold_limit.urdf_row(text), com_on_joint.row(text), solids.row(resolved)]
 
 
 def _bad_number_report(v2, path: Path, root: Path, shown: str, fmt: str, found: list, source: str,

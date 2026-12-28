@@ -7,9 +7,11 @@ files as they are, not by the corrected copies.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import inspect
 import io
+import re
 import sys
 import textwrap
 from pathlib import Path
@@ -566,8 +568,40 @@ def _console_safe() -> None:
             pass
 
 
+class _LogSafe:
+    """A text stream that a robot file cannot use to give orders to a CI log or a terminal (28 Dec 2026).
+
+    Link, joint and mesh names are printed, and an XML name can hold a line break (``&#10;``). GitHub Actions
+    runs a log line that starts with ``::`` as a command, so a name could add a false error or hide text. A
+    line that starts so, whatever printed it, gets a space between the colons; ``##[`` gets one too, and
+    control characters other than tab and line ends (a terminal's escape codes) are dropped."""
+
+    _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+    _COMMAND = re.compile(r"(^|[\r\n])(\s*):(?=:)")
+
+    def __init__(self, stream):
+        self._stream = stream
+        self._line = ""  # what this line holds so far
+
+    def write(self, text: str) -> int:
+        clean = self._CONTROL.sub("", text)
+        joined = self._COMMAND.sub(r"\1\2: ", (self._line if not self._line.strip() else "x") + clean)
+        clean = joined[len(self._line) if not self._line.strip() else 1:].replace("##[", "## [")
+        self._line = re.split(r"[\r\n]", self._line + clean)[-1]
+        self._stream.write(clean)
+        return len(text)
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
 def main(argv: list[str] | None = None) -> int:
     _console_safe()
+    with contextlib.redirect_stdout(_LogSafe(sys.stdout)), contextlib.redirect_stderr(_LogSafe(sys.stderr)):
+        return _main(argv)
+
+
+def _main(argv: list[str] | None = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
     if raw and raw[0] in SUBCOMMANDS:
         return SUBCOMMANDS[raw[0]](raw[1:])
